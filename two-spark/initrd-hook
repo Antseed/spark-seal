@@ -1,0 +1,9 @@
+#!/bin/sh
+# Puts the sealed service inside the initrd, which the boot loader measures into the TPM (PCR 9).
+case "$1" in prereqs) echo; exit 0 ;; esac
+. /usr/share/initramfs-tools/hook-functions
+mkdir -p "$DESTDIR/sealed"
+# Everything install.sh put there for this role: code, engine settings, and on the head the second's record.
+cp -p /usr/local/lib/sealed/* "$DESTDIR/sealed/"
+[ -e /etc/sealed-enforce ] && : > "$DESTDIR/sealed/enforce"
+exit 0

@@ -1,0 +1,1605 @@
+diff --git a/CHANGELOG.md b/CHANGELOG.md
+index c31185fd..95dc4787 100644
+--- a/CHANGELOG.md
++++ b/CHANGELOG.md
+@@ -4,6 +4,8 @@ Each release's page on GitHub has its notes and measurements. See [the 1.0.0 rel
+ 
+ ## Unreleased
+ 
++- DeepSeek-V4.1 CUDA at `--tp 2`: `serve --encrypt-link --rank-secret FILE` (on both ranks, off by default) seals every tensor gather between the hosts with AES-256-GCM under a key made at each start, and `--confidential` admits `--tp 2` with it. Large gathers go over RoCE in slot-sized ops; a start or call that would need NCCL for tensors is refused. Needs a RoCE kernel image from this tree (`-Dtp-nvcc` or `-Dtp-fatbin`).
++
+ - CI: fixed Windows `bench_paired` flags/stat parity, Python 3.11 IPv6 bracket URL validation, and raised `benchmark-clients` timeout to 15m (#12016).
+ 
+ - **CLI (`doctor`)**: Add `--golden10` exactness and readiness proof doctor with signed receipt checks (#11966).
+diff --git a/SECURITY.md b/SECURITY.md
+index 38860646..629b7794 100644
+--- a/SECURITY.md
++++ b/SECURITY.md
+@@ -83,6 +83,12 @@ ids over NCCL (`glm/cuda_follow.zig`, `minimax_m3/cuda_follow.zig`), so on those
+ prompt as well and has to be trusted the same way. The cluster links (`serve --cluster`, `tensorfold node`) are a
+ separate transport and do not use this key.
+ 
++The exception is DeepSeek-V4.1 on CUDA at `--tp 2` with `serve --encrypt-link` and `--rank-secret` on both ranks: the
++tensors then cross RoCE only, sealed with AES-256-GCM under a key made at each start, and nothing falls back to NCCL.
++That protects the link against someone who can read or change its traffic. It does not protect against the owner of
++either machine: the rank secret is a file that owner can read, so proving it does not show which program is on the
++other end, and the plain tensors are in that machine's memory.
++
+ ## Release files
+ 
+ Each release's archives have SHA-256 files beside them on the release page, and Homebrew checks the macOS archive's
+diff --git a/docs/run-guide.md b/docs/run-guide.md
+index 41b19173..e48687fe 100644
+--- a/docs/run-guide.md
++++ b/docs/run-guide.md
+@@ -129,9 +129,10 @@ The GLP flags are left out where the build cannot serve them (everything but Met
+ | `--dashboard` | Enable the local `/dashboard` page and `/stats` endpoint. |
+ | `--log-json` | Write the access, `ended` and `refused` lines as one JSON object each, with `event` set to `access`, `ended` or `refused`. `access` is written when the response starts, with the HTTP status and the request id once assigned. `ended` is written only when the client left or the reply failed, with `prompt` and `tokens`. `refused` is written for an error reply, before its `access` line. Long fields are cut so each line still parses. Off keeps the text lines. |
+ | `--execution-witness` | Serve `GET /v1/execution/witness` to read-scoped keys: a snapshot of the running binary, the checkpoint's text files, the serve defaults and settings, or why it is unknown. Needs an API key, `--unix-socket` or `--listen-fd`; see [execution witness](api.md#execution-witness). |
+-| `--confidential` | Start only when nothing keeps request content on disk, sends it to another process or fetches a URL a request names: `--record`, `--learn` and the flags that imply it (`--prompt-cache-disk` among them), `--recall`, `--slide`, `--spill-gib`, `--compact-memory`, `--fsr-route-trace`, `--cortheon`, `--tp` above 1, `--speed-up`, `--vision-urls`, `--vision-pdf`, `--manage-voices`, `--vision` itself (image, video and PDF input, whose codecs are found outside the engine's folder), `--workspace`, `--workspace-state`, `--media-jobs-dir`, `--prefill-from`, `--mcdma-link` and `--mcdma-produce` are refused, and so is any `TENSORFOLD_*`, `TF_*`, `FZ_*`, `GLM_*`, `GEMMA_*`, `MCDMA_*` or `XPU_*` variable (`TENSORFOLD_REQUEST_LOG` and `TENSORFOLD_REQUEST_JOURNAL` among them), `DYLD_*`, `LD_*` or `GLIBC_TUNABLES`, and the GPU drivers' dump, injection and capture variables (`CUDA_ENABLE_*`, `CUDA_COREDUMP_*`, `CUDA_INJECTION*`, `NVTX_INJECTION*`, `MTL_CAPTURE*`, `METAL_CAPTURE*`, `MTL_DEBUG_LAYER`, `METAL_DEVICE_WRAPPER_TYPE`, `MTL_SHADER_VALIDATION`) and the web-search credential `BRAVE_SEARCH_API_KEY` in the environment (named, never their values). Every serving entry point checks this first, before it reads another setting or a key file, so no diagnostic shows a value. The platform loader consumes `LD_PRELOAD`, `LD_AUDIT` and `DYLD_INSERT_LIBRARIES` before `main`; refusing them stops the server from serving in that environment, but does not prevent or undo their injection. A launcher must scrub them before `exec` for that boundary. The process also turns its core dumps off, soft and hard limits, and stops same-user debugger reads: not dumpable on Linux, `PT_DENY_ATTACH` on macOS. Once it starts, no error or log line carries request text: every HTTP error body (status 400 and up), and every stream or WebSocket error event, has a fixed message, its `type` and `code` only when they are fixed words clients key on (`context_length_exceeded`, the retry codes and the like), and a `request_id` (the reply id, or `req-N`). A log line keeps its fixed words, numbers, enums and server-made ids, and writes `-` for any other text; the access line becomes `<request id> <status> <type> <code>`, and a refusal's `refused` line is left out. On Linux, an existing tracer (`TracerPid` nonzero), or missing, duplicate, malformed, overflowing or unreadable tracer state, refuses startup. On Linux, confidential serving requires `mlockall(MCL_CURRENT \| MCL_FUTURE)` over the whole process, covering current and future pages; there is no unlocked fallback. Provision both soft and hard `RLIMIT_MEMLOCK` before launch for model weights, tokenizer, libraries, thread stacks, requests and responses, and later growth, not just the 32 MiB request-body and 1 MiB retained-arena caps. A shell launcher can use `ulimit -l KIB`; Docker or Podman can use `--ulimit memlock=BYTES:BYTES`; a systemd service can set `LimitMEMLOCK=BYTES` under `[Service]`. If the limit is too low, startup refuses with `--confidential could not lock process memory against swap: raise RLIMIT_MEMLOCK (ulimit -l) before restart`. Startup success does not reserve unlimited future mappings: a later mapping or connection-thread stack can still fail when the limit is exhausted. On macOS, which has no `mlockall`, swap protection comes from the system's encrypted swap instead of locked memory: after `PT_DENY_ATTACH`, startup reads `vm.swapusage` and refuses with `--confidential needs encrypted swap on macOS; vm.swapusage reports it off or unreadable` unless the kernel reports swap encrypted. Once it starts, every library it opens comes from the engine's folder (the executable's, and `../lib` beside it), from `/usr/lib` and `/System/Library` on macOS, or by one of the CUDA runtime names on Linux (`libcuda.so.1`, `libnvidia-ml.so.1`, `libnccl.so.2`, `libcublas.so.13`, `libcublasLt.so.13` and their unversioned names, and `libc.so.6`); any other load through the shared loader is refused, so HIP's libraries and Level Zero's loader (XPU) do not load in this mode. macOS and Linux. Responses keep nothing: every create, over HTTP or a WebSocket, must send `"store": false` itself, and any `previous_response_id` other than null is refused; an omitted, true or non-boolean `store` and a parent both get 403 with code `confidential`, and a WebSocket caches no turn. |
++| `--confidential` | Start only when nothing keeps request content on disk, sends it to another process or fetches a URL a request names: `--record`, `--learn` and the flags that imply it (`--prompt-cache-disk` among them), `--recall`, `--slide`, `--spill-gib`, `--compact-memory`, `--fsr-route-trace`, `--cortheon`, `--tp` above 1 (except `--tp 2` with `--encrypt-link` and `--rank-secret`), `--speed-up`, `--vision-urls`, `--vision-pdf`, `--manage-voices`, `--vision` itself (image, video and PDF input, whose codecs are found outside the engine's folder), `--workspace`, `--workspace-state`, `--media-jobs-dir`, `--prefill-from`, `--mcdma-link` and `--mcdma-produce` are refused, and so is any `TENSORFOLD_*`, `TF_*`, `FZ_*`, `GLM_*`, `GEMMA_*`, `MCDMA_*` or `XPU_*` variable (`TENSORFOLD_REQUEST_LOG` and `TENSORFOLD_REQUEST_JOURNAL` among them), `DYLD_*`, `LD_*` or `GLIBC_TUNABLES`, and the GPU drivers' dump, injection and capture variables (`CUDA_ENABLE_*`, `CUDA_COREDUMP_*`, `CUDA_INJECTION*`, `NVTX_INJECTION*`, `MTL_CAPTURE*`, `METAL_CAPTURE*`, `MTL_DEBUG_LAYER`, `METAL_DEVICE_WRAPPER_TYPE`, `MTL_SHADER_VALIDATION`) and the web-search credential `BRAVE_SEARCH_API_KEY` in the environment (named, never their values). Every serving entry point checks this first, before it reads another setting or a key file, so no diagnostic shows a value. The platform loader consumes `LD_PRELOAD`, `LD_AUDIT` and `DYLD_INSERT_LIBRARIES` before `main`; refusing them stops the server from serving in that environment, but does not prevent or undo their injection. A launcher must scrub them before `exec` for that boundary. The process also turns its core dumps off, soft and hard limits, and stops same-user debugger reads: not dumpable on Linux, `PT_DENY_ATTACH` on macOS. Once it starts, no error or log line carries request text: every HTTP error body (status 400 and up), and every stream or WebSocket error event, has a fixed message, its `type` and `code` only when they are fixed words clients key on (`context_length_exceeded`, the retry codes and the like), and a `request_id` (the reply id, or `req-N`). A log line keeps its fixed words, numbers, enums and server-made ids, and writes `-` for any other text; the access line becomes `<request id> <status> <type> <code>`, and a refusal's `refused` line is left out. On Linux, an existing tracer (`TracerPid` nonzero), or missing, duplicate, malformed, overflowing or unreadable tracer state, refuses startup. On Linux, confidential serving requires `mlockall(MCL_CURRENT \| MCL_FUTURE)` over the whole process, covering current and future pages; there is no unlocked fallback. Provision both soft and hard `RLIMIT_MEMLOCK` before launch for model weights, tokenizer, libraries, thread stacks, requests and responses, and later growth, not just the 32 MiB request-body and 1 MiB retained-arena caps. A shell launcher can use `ulimit -l KIB`; Docker or Podman can use `--ulimit memlock=BYTES:BYTES`; a systemd service can set `LimitMEMLOCK=BYTES` under `[Service]`. If the limit is too low, startup refuses with `--confidential could not lock process memory against swap: raise RLIMIT_MEMLOCK (ulimit -l) before restart`. Startup success does not reserve unlimited future mappings: a later mapping or connection-thread stack can still fail when the limit is exhausted. On macOS, which has no `mlockall`, swap protection comes from the system's encrypted swap instead of locked memory: after `PT_DENY_ATTACH`, startup reads `vm.swapusage` and refuses with `--confidential needs encrypted swap on macOS; vm.swapusage reports it off or unreadable` unless the kernel reports swap encrypted. Once it starts, every library it opens comes from the engine's folder (the executable's, and `../lib` beside it), from `/usr/lib` and `/System/Library` on macOS, or by one of the CUDA runtime names on Linux (`libcuda.so.1`, `libnvidia-ml.so.1`, `libnccl.so.2`, `libcublas.so.13`, `libcublasLt.so.13` and their unversioned names, and `libc.so.6`); any other load through the shared loader is refused, so HIP's libraries and Level Zero's loader (XPU) do not load in this mode. macOS and Linux. Responses keep nothing: every create, over HTTP or a WebSocket, must send `"store": false` itself, and any `previous_response_id` other than null is refused; an omitted, true or non-boolean `store` and a parent both get 403 with code `confidential`, and a WebSocket caches no turn. |
+ | `--confidential-keep-seconds N` | Only with `--confidential`: the most a request's `keep_seconds` may ask. A request that sends `keep_seconds` opts in to memory-only kept prompt states — they live only in RAM, are salted per API key (a request's own `cache_salt` still counts within its key), carry a deadline stamped when they are kept, and are wiped on every drop; an ask past `N`, or when the bound is 0, is refused with HTTP 400. A request without `keep_seconds` keeps and resumes nothing, exactly as `--confidential` alone. macOS and Linux. |
+-| `--dsv41-assets DIR`, `--dsv41-engram-dir DIR`, `--experimental deepseek` | DeepSeek-V4.1's start-up inputs as flags: they set `TF_DSV41_ASSETS`, `TF_DSV41_ENGRAM_DIR` and `TF_EXPERIMENTAL` for the engine (the flag wins over the variable), so `--confidential`, which refuses every `TF_*` variable, can start it. The execution witness's `components.preparation` binds each one given. On CUDA, `--tp`, `--rank`, `--master`, `--master-port` and `--rank-secret` name the ranks; `--confidential` still refuses `--tp` above 1. |
++| `--dsv41-assets DIR`, `--dsv41-engram-dir DIR`, `--experimental deepseek` | DeepSeek-V4.1's start-up inputs as flags: they set `TF_DSV41_ASSETS`, `TF_DSV41_ENGRAM_DIR` and `TF_EXPERIMENTAL` for the engine (the flag wins over the variable), so `--confidential`, which refuses every `TF_*` variable, can start it. The execution witness's `components.preparation` binds each one given. On CUDA, `--tp`, `--rank`, `--master`, `--master-port` and `--rank-secret` name the ranks; `--confidential` refuses `--tp` above 1 except `--tp 2` with `--encrypt-link` and `--rank-secret`. |
++| `--encrypt-link` | DeepSeek-V4.1 on CUDA at `--tp 2`, on both ranks, with `--rank-secret`: every tensor gather crosses RoCE sealed with AES-256-GCM under a key made at this start. The NIC sees sealed bytes only; each rank's CPU checks and decrypts a slot before its GPU may read it, and a slot that fails the check stops the group. Gathers past `TF_TP_MAILBOX_MAX_KB` go in slot-sized ops; there is no NCCL fallback. Needs a binary built with `-Dtp-nvcc` or `-Dtp-fatbin` and a CPU with AES instructions. Off by default. It does not protect against the owner of either machine, who can read the rank secret file. |
+ | `--myelin` | Metal, Qwen3.8-27B or a Day-0 model: tune kernel schedules while idle, keeping only variants whose output bytes equal the served kernels'; requires a build with optional `ashhart/tf-myelin` (`-Dmyelin=true`). Muse Glimmer 1.5 attaches through the package's Muse Glimmer bridge when it has one, and otherwise refuses `--myelin` at start-up instead of serving without it. Off by default. |
+ | `--myelin-cache-dir DIR`, `--myelin-no-cache` | Where `--myelin` keeps its chosen schedules, or keep none; neither turns Myelin on. |
+ | `--myelin-day0` | Metal: serve a plain BF16 GQA checkpoint that no engine claims when built with optional `ashhart/tf-myelin` (`-Dmyelin=true`); without it such a model is refused as before. |
+diff --git a/zig/build/dsv41_cuda.zig b/zig/build/dsv41_cuda.zig
+index c1e42d86..164dd43e 100644
+--- a/zig/build/dsv41_cuda.zig
++++ b/zig/build/dsv41_cuda.zig
+@@ -40,6 +40,7 @@ pub fn assemble(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.b
+     m.addImport("dsv41_kernels", dk);
+     const tp = @import("tp.zig").module(b, target, optimize, cuda);
+     m.addImport("tp", tp);
++    m.addImport("tp_kernel", @import("tp.zig").mailboxModule(b)); // --encrypt-link's RoCE kernels (-Dtp-nvcc)
+     m.addImport("fabric", b.createModule(.{
+         .root_source_file = b.path("zig/src/fabric/fabric.zig"),
+         .target = target,
+diff --git a/zig/build/tp.zig b/zig/build/tp.zig
+index 4cbef8d2..4382d4b2 100644
+--- a/zig/build/tp.zig
++++ b/zig/build/tp.zig
+@@ -121,6 +121,11 @@ pub fn add(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.builti
+     b.step("test-rank-auth-host", "The rank links' key proof over loopback: ranks, strangers, replays and key files").dependOn(&rank_auth_tests.step);
+     const rank_seal = b.createModule(.{ .root_source_file = b.path("zig/src/platform/rank_seal.zig"), .target = host, .optimize = .debug, .link_libc = true });
+     b.step("test-rank-seal-host", "Rank record encryption, tamper refusal and key files without sockets").dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = rank_seal })).step);
++    const link_seal = b.createModule(.{ .root_source_file = b.path("zig/src/fabric/tp/link_seal.zig"), .target = host, .optimize = .debug, .link_libc = true });
++    const link_seal_tests = b.addRunArtifact(b.addTest(.{ .root_module = link_seal }));
++    b.step("test-link-seal-host", "--encrypt-link's sealed slots: round trip, tamper and replay refusal, nonces, lengths").dependOn(&link_seal_tests.step);
++    tp_step.dependOn(&link_seal_tests.step);
++    test_step.dependOn(&link_seal_tests.step);
+     tp_step.dependOn(&rank_auth_tests.step);
+     test_step.dependOn(&rank_auth_tests.step);
+     tp_step.dependOn(cli_step);
+diff --git a/zig/src/core/engine_open.zig b/zig/src/core/engine_open.zig
+index e8f53543..b1235639 100644
+--- a/zig/src/core/engine_open.zig
++++ b/zig/src/core/engine_open.zig
+@@ -115,6 +115,8 @@ pub const Open = struct {
+     launch_from: []const u8 = "",
+     master: []const u8 = "",
+     master_port: u16 = 29551,
++    /// --encrypt-link: the ranks' tensor traffic crosses sealed, or the start fails.
++    encrypt_link: bool = false,
+     /// --policy: the engine's policy as `key=value,...`; empty: its defaults.
+     policy: []const u8 = "",
+     /// --vision: load the checkpoint's image tower (null: text only; an engine without one refuses).
+diff --git a/zig/src/fabric/tp/README.md b/zig/src/fabric/tp/README.md
+index 61098dc5..eaf1e4a4 100644
+--- a/zig/src/fabric/tp/README.md
++++ b/zig/src/fabric/tp/README.md
+@@ -140,6 +140,20 @@ A rank whose transport fails moves its queue pairs to the error state and keeps
+ `run_transport.sh MASTER_ADDR PEER_SSH OUTDIR` checks that failure path on two hosts with `tf-tp-test failfast V
+ transport` and stops at the first kernel log line or HCA error counter that grows; run it with no arguments for help.
+ 
++## Sealed RoCE (`serve --encrypt-link`)
++
++Two ranks, `--rank-secret` on both. It sets the RoCE backend, chunks every gather past the slot and drops the NCCL
++fallback, whatever the variables say; an all-reduce past the slot, an exchange past it, `send` or `recv` abort.
++NCCL is still set up: it carries the boot probes (synthetic bytes), the GPU inventory and the barrier.
++
++The kernel is unchanged in what it reads and writes. Its slots and flags are no longer registered with the NIC. The
++proxy seals each send slot into a wire region (`link_seal.zig`), and only that region is posted and written by the
++peer. When every stripe's flag has landed, the proxy copies the slot out of the peer's reach, checks and decrypts it
++into the receive slot, then sets the GPU's flags. Three helper threads share the segments of a slot.
++
++`zig build test-link-seal-host` tests the sealing on any host; `zig build test-tp` on Linux runs the protocol with it
++over the shared-memory wire.
++
+ ## Experimental four-rank ring
+ 
+ The multirank wire supports gathers for three through eight ranks. Its reductions and exchange use NCCL.
+diff --git a/zig/src/fabric/tp/config.zig b/zig/src/fabric/tp/config.zig
+index b069730e..546ce8f9 100644
+--- a/zig/src/fabric/tp/config.zig
++++ b/zig/src/fabric/tp/config.zig
+@@ -4,6 +4,7 @@ const log = @import("log.zig");
+ const graph_cache = @import("cuda").graph_cache;
+ const nccl = @import("cuda").nccl;
+ const auth = @import("sys").rank_auth;
++const link_seal = @import("link_seal.zig");
+ 
+ pub const Backend = enum {
+     /// NCCL for everything (the default).
+@@ -79,6 +80,8 @@ pub const Config = struct {
+     /// `shm` runs the RoCE protocol on one host without RDMA (tests); `verbs` is the real wire.
+     roce_wire: enum { verbs, shm } = .verbs,
+     roce_fallback: Fallback = .nccl,
++    /// serve --encrypt-link, never a variable: tensor traffic is sealed (`sealedLink`).
++    encrypt_link: bool = false,
+     /// Four-rank neighbour relay only (TF_TP_ROCE_RELAY); mesh and two-rank defaults keep their wire.
+     roce_relay: bool = false,
+     /// TF_TP_ROCE_RELAY_MAX_KB: gathers above this per-rank size stay on NCCL, without shrinking the slots.
+@@ -207,6 +210,20 @@ pub const Config = struct {
+         return parseFor(&envGet, world, rank);
+     }
+ 
++    /// --encrypt-link's settings whatever the variables say: RoCE, chunked, no NCCL fallback, fail-fast; or a refusal.
++    pub fn sealedLink(c: Config, kernel_image: bool, force_host: bool) Error!Config {
++        if (link_seal.refusal(.{ .world = c.world, .keyed = c.secret.keyed, .secret_file = !c.own_key, .kernel_image = kernel_image, .force_host = force_host, .relay = c.roce_relay, .slot_bytes = c.mailbox_max_bytes, .max_write = max_rdma_write })) |why| {
++            log.warn("--encrypt-link: refusing to start: {s}", .{why});
++            return error.BadSetting;
++        }
++        var out = c;
++        out.backend = .roce;
++        out.roce_fallback = .@"error";
++        out.roce_chunked_bytes = std.math.maxInt(usize);
++        out.failfast = true;
++        return out;
++    }
++
+     pub fn resolved(c: Config) Config {
+         var out = c;
+         if (out.graph_cache_env == null) out.graph_cache_env = envGet("TF_GRAPH_CACHE");
+@@ -237,6 +254,7 @@ pub const Config = struct {
+             h.update(c.family_settings);
+         }
+         if (c.graph_cache) |g| h.update(&g.effective(c.graph_cache_env).digest());
++        if (c.encrypt_link) h.update("encrypt-link"); // a rank without it would read sealed bytes as tensors
+         var out: [32]u8 = undefined;
+         h.final(&out);
+         return out;
+diff --git a/zig/src/fabric/tp/hybrid.zig b/zig/src/fabric/tp/hybrid.zig
+index 78bbb66e..e1f93591 100644
+--- a/zig/src/fabric/tp/hybrid.zig
++++ b/zig/src/fabric/tp/hybrid.zig
+@@ -75,6 +75,8 @@ pub const Hybrid = struct {
+     chunked_bytes: usize = 0,
+     /// Every rank's `varFits(16)`, agreed at `Session.open` (the bootstrap's all-gather): `varAgreed`'s answer.
+     var_agreed: bool = false,
++    /// --encrypt-link: request data crosses on the sealed RoCE path only; anything NCCL would carry aborts.
++    sealed: bool = false,
+ 
+     pub fn iface(h: *Hybrid) collective.Collective {
+         return .{ .ptr = h, .vtable = if (h.small == .mailbox) &mailbox_vtable else &roce_vtable };
+@@ -110,6 +112,14 @@ pub const Hybrid = struct {
+         return n <= h.max_bytes and h.small.fits(n);
+     }
+ 
++    /// --encrypt-link has no path for this call but NCCL, which is cleartext: the transport aborts.
++    fn refuse(h: *Hybrid, what: []const u8) Error {
++        std.log.err("--encrypt-link: {s} has no sealed path and would cross in cleartext over NCCL; aborting", .{what});
++        h.small.abort();
++        Nccl.iface(h.nccl).abort();
++        return error.Unsupported;
++    }
++
+     fn rankOf(ptr: *anyopaque) u32 {
+         return self_(ptr).nccl.me;
+     }
+@@ -121,12 +131,17 @@ pub const Hybrid = struct {
+     fn allReduce(ptr: *anyopaque, s: DevicePtr, r: DevicePtr, count: usize, t: DType, op: Op, stream: collective.Stream) Error!void {
+         const h = self_(ptr);
+         if (h.small != .roce_multi and op == .sum and (t == .f32 or t == .bf16) and h.routed(count * t.size())) return h.small.sum(s, r, count, t, stream);
++        if (h.sealed) return h.refuse("this all-reduce");
+         return Nccl.allReduce(h.nccl, s, r, count, t, op, stream);
+     }
+ 
+     fn allGather(ptr: *anyopaque, s: DevicePtr, r: DevicePtr, count: usize, t: DType, stream: collective.Stream) Error!void {
+         const h = self_(ptr);
+         if (h.routed(count * t.size())) return h.small.gather(s, r, count * t.size(), stream);
++        if (h.sealed) return switch (h.small) {
++            .roce => |p| p.allGatherChunked(s, r, count * t.size(), stream),
++            else => h.refuse("this all-gather"),
++        };
+         return Nccl.allGather(h.nccl, s, r, count, t, stream);
+     }
+ 
+@@ -173,14 +188,17 @@ pub const Hybrid = struct {
+         const h = self_(ptr);
+         try collective.checkPeer(h.nccl.me, h.nccl.size, peer);
+         if (h.small.pairs() and h.routed(count * t.size())) return h.small.exchange(s, r, count * t.size(), stream);
++        if (h.sealed) return h.refuse("this exchange");
+         return Nccl.exchange(h.nccl, s, r, count, t, peer, stream);
+     }
+ 
+     fn send(ptr: *anyopaque, buf: DevicePtr, count: usize, t: DType, peer: u32, stream: collective.Stream) Error!void {
++        if (self_(ptr).sealed) return self_(ptr).refuse("a send");
+         return Nccl.iface(self_(ptr).nccl).send(buf, count, t, peer, stream);
+     }
+ 
+     fn recv(ptr: *anyopaque, buf: DevicePtr, count: usize, t: DType, peer: u32, stream: collective.Stream) Error!void {
++        if (self_(ptr).sealed) return self_(ptr).refuse("a receive");
+         return Nccl.iface(self_(ptr).nccl).recv(buf, count, t, peer, stream);
+     }
+ 
+diff --git a/zig/src/fabric/tp/link_seal.zig b/zig/src/fabric/tp/link_seal.zig
+new file mode 100644
+index 00000000..5185aac3
+--- /dev/null
++++ b/zig/src/fabric/tp/link_seal.zig
+@@ -0,0 +1,472 @@
++//! --encrypt-link's AES-256-GCM slots: [magic, length, counter][one tag a segment][ciphertext], segments in parallel.
++const std = @import("std");
++const builtin = @import("builtin");
++const Aead = std.crypto.aead.aes_gcm.Aes256Gcm;
++const Hkdf = std.crypto.kdf.hkdf.HkdfSha256;
++
++/// AES and carry-less multiply instructions; without them the link would crawl, so the mode refuses to start.
++pub const hardware = std.crypto.core.aes.has_hardware_support;
++/// The bytes one core seals in one piece.
++pub const segment = 32 * 1024;
++pub const tag_len = Aead.tag_length;
++/// Each rank's share of the start's key material.
++pub const half_len = 32;
++pub const max_helpers = 7;
++/// Threads beside the proxy that seal and open a slot's segments.
++pub const default_helpers = 3;
++const fields_len = 16;
++const magic: u32 = 0x314b_4c54; // "TLK1"
++/// A helper spins this many idle polls, then naps 20 us at a time.
++const idle_spins: u64 = 2_000_000;
++
++pub const Error = error{ LinkSealBroken, LinkSealLength, LinkSealSpent };
++
++/// What a start in this mode is checked against (`Session.open`).
++pub const Facts = struct {
++    world: u32,
++    /// The ranks prove a key, so their TCP links are sealed.
++    keyed: bool,
++    /// That key came from --rank-secret, not the account's own key.
++    secret_file: bool,
++    kernel_image: bool,
++    /// TF_PEER_FABRIC forces the host path.
++    force_host: bool,
++    relay: bool,
++    slot_bytes: usize,
++    max_write: usize,
++    hardware: bool = hardware,
++};
++
++/// Why this mode may not start; null: it may.
++pub fn refusal(f: Facts) ?[]const u8 {
++    if (f.world != 2) return "it seals the link between two ranks: serve with --tp 2";
++    if (!f.keyed or !f.secret_file) return "it needs --rank-secret FILE on both ranks: the link's key is agreed over the sealed control link";
++    if (!f.hardware) return "this build has no AES instructions: build for this machine's CPU";
++    if (!f.kernel_image) return "it needs the RoCE kernel image: build with -Dtp-nvcc or -Dtp-fatbin";
++    if (f.force_host) return "the peer fabric is forced to the host path, which sends tensors in cleartext over NCCL";
++    if (f.relay) return "the four-rank relay is not sealed";
++    if (f.slot_bytes == 0 or f.slot_bytes % 16 != 0 or headLen(f.slot_bytes) + f.slot_bytes > f.max_write) return "a sealed slot does not fit one RDMA write: lower TF_TP_MAILBOX_MAX_KB";
++    return null;
++}
++
++/// The bytes before the ciphertext in a sealed slot of `slot` plain bytes (a multiple of 16).
++pub fn headLen(slot: usize) usize {
++    return std.mem.alignForward(usize, fields_len + tag_len * segments(slot), 16);
++}
++
++fn segments(len: usize) usize {
++    return (len + segment - 1) / segment;
++}
++
++/// A segment's nonce: the slot's place in its direction, then the segment's place in the slot.
++fn nonce(counter: u64, part: u32) [Aead.nonce_length]u8 {
++    var n: [Aead.nonce_length]u8 = undefined;
++    std.mem.writeInt(u64, n[0..8], counter, .little);
++    std.mem.writeInt(u32, n[8..12], part, .little);
++    return n;
++}
++
++/// One rank's two keys: what it seals with and what it opens with.
++pub const Keys = struct { out: [Aead.key_length]u8, in: [Aead.key_length]u8 };
++
++/// Both ranks' fresh halves, in rank order, to `rank`'s keys; each direction has its own.
++pub fn derive(rank: u1, halves: *const [2][half_len]u8) Keys {
++    var ikm: [2 * half_len]u8 = undefined;
++    defer std.crypto.secureZero(u8, &ikm);
++    ikm[0..half_len].* = halves[0];
++    ikm[half_len..].* = halves[1];
++    var prk = Hkdf.extract("tensorfold link seal v1", &ikm);
++    defer std.crypto.secureZero(u8, &prk);
++    var keys: Keys = undefined;
++    Hkdf.expand(if (rank == 0) &keys.out else &keys.in, "rank 0 to rank 1", prk);
++    Hkdf.expand(if (rank == 0) &keys.in else &keys.out, "rank 1 to rank 0", prk);
++    return keys;
++}
++
++const Job = struct {
++    opening: bool,
++    src: [*]const u8,
++    dst: [*]u8,
++    /// The sealed slot's tags: written when sealing, read when opening.
++    tags: [*]u8,
++    len: usize,
++    counter: u64,
++    fields: [fields_len]u8,
++    parts: usize,
++};
++
++const Helper = struct {
++    thread: std.Thread = undefined,
++    go: std.atomic.Value(u64) = .init(0),
++    done: std.atomic.Value(u64) = .init(0),
++};
++
++/// One rank's sealing state. One thread calls `seal` and `open` (the proxy); the helpers only run its jobs.
++pub const Sealer = struct {
++    keys: Keys,
++    slot: usize,
++    sent: u64 = 0,
++    got: u64 = 0,
++    /// A slot failed to open: nothing more is sealed or opened.
++    broken: bool = false,
++    helpers: [max_helpers]Helper = @splat(.{}),
++    n_helpers: usize = 0,
++    stop: std.atomic.Value(bool) = .init(false),
++    job: Job = undefined,
++    gen: u64 = 0,
++    bad: std.atomic.Value(bool) = .init(false),
++
++    /// `s` must not move until `deinit`: the helpers hold it.
++    pub fn init(s: *Sealer, keys: Keys, slot: usize, helpers: usize) std.Thread.SpawnError!void {
++        s.* = .{ .keys = keys, .slot = slot };
++        errdefer s.deinit();
++        while (s.n_helpers < @min(helpers, max_helpers)) {
++            s.helpers[s.n_helpers].thread = try std.Thread.spawn(.{}, help, .{ s, s.n_helpers });
++            s.n_helpers += 1;
++        }
++    }
++
++    pub fn deinit(s: *Sealer) void {
++        s.stop.store(true, .release);
++        for (s.helpers[0..s.n_helpers]) |h| h.thread.join();
++        s.n_helpers = 0;
++        std.crypto.secureZero(u8, &s.keys.out);
++        std.crypto.secureZero(u8, &s.keys.in);
++        s.broken = true;
++    }
++
++    /// The most bytes a sealed slot takes.
++    pub fn sealedMax(s: *const Sealer) usize {
++        return headLen(s.slot) + s.slot;
++    }
++
++    fn check(s: *const Sealer, len: usize) Error!void {
++        if (len == 0 or len % 16 != 0 or len > s.slot) return error.LinkSealLength;
++    }
++
++    /// `plain` sealed into `wire`; returns the bytes of `wire` to send (a multiple of 16).
++    pub fn seal(s: *Sealer, plain: []const u8, wire: []u8) Error!usize {
++        if (s.broken) return error.LinkSealBroken;
++        try s.check(plain.len);
++        const head = headLen(s.slot);
++        if (wire.len < head + plain.len) return error.LinkSealLength;
++        if (s.sent == std.math.maxInt(u64)) return error.LinkSealSpent;
++        var fields: [fields_len]u8 = undefined;
++        std.mem.writeInt(u32, fields[0..4], magic, .little);
++        std.mem.writeInt(u32, fields[4..8], @intCast(plain.len), .little);
++        std.mem.writeInt(u64, fields[8..16], s.sent, .little);
++        wire[0..fields_len].* = fields;
++        // the counter is spent before a byte is sealed with it: no path seals twice under one nonce
++        const counter = s.sent;
++        s.sent += 1;
++        s.run(.{ .opening = false, .src = plain.ptr, .dst = wire.ptr + head, .tags = wire.ptr + fields_len, .len = plain.len, .counter = counter, .fields = fields, .parts = 1 });
++        return head + plain.len;
++    }
++
++    /// The next slot of `wire` (its sender can still write it) into `out`, which no NIC may; a failure zeroes `out`.
++    pub fn open(s: *Sealer, wire: []const u8, out: []u8) Error!usize {
++        if (s.broken) return error.LinkSealBroken;
++        errdefer s.broken = true;
++        const head = headLen(s.slot);
++        if (wire.len < head) return error.LinkSealLength;
++        const fields: [fields_len]u8 = wire[0..fields_len].*; // one read: what is checked is what is authenticated
++        const len: usize = std.mem.readInt(u32, fields[4..8], .little);
++        if (std.mem.readInt(u32, fields[0..4], .little) != magic) return error.LinkSealBroken;
++        if (std.mem.readInt(u64, fields[8..16], .little) != s.got) return error.LinkSealBroken;
++        try s.check(len);
++        if (wire.len < head + len or out.len < len) return error.LinkSealLength;
++        s.bad.store(false, .monotonic);
++        // `tags` is only read when opening
++        s.run(.{ .opening = true, .src = wire.ptr + head, .dst = out.ptr, .tags = @constCast(wire.ptr + fields_len), .len = len, .counter = s.got, .fields = fields, .parts = 1 });
++        if (s.bad.load(.monotonic)) {
++            std.crypto.secureZero(u8, out[0..len]);
++            return error.LinkSealBroken;
++        }
++        s.got += 1;
++        return len;
++    }
++
++    fn run(s: *Sealer, job: Job) void {
++        s.job = job;
++        s.job.parts = @max(1, @min(s.n_helpers + 1, segments(job.len)));
++        const woken = s.job.parts - 1;
++        s.gen += 1;
++        for (s.helpers[0..woken]) |*h| h.go.store(s.gen, .release);
++        s.share(0);
++        for (s.helpers[0..woken]) |*h| while (h.done.load(.acquire) != s.gen) std.atomic.spinLoopHint();
++    }
++
++    fn help(s: *Sealer, i: usize) void {
++        const h = &s.helpers[i];
++        var seen: u64 = 0;
++        var idle: u64 = 0;
++        while (!s.stop.load(.acquire)) {
++            const go = h.go.load(.acquire);
++            if (go == seen) {
++                idle +|= 1;
++                if (idle >= idle_spins) nap() else std.atomic.spinLoopHint();
++                continue;
++            }
++            idle = 0;
++            seen = go;
++            s.share(i + 1);
++            h.done.store(go, .release);
++        }
++    }
++
++    /// Participant `p`'s segments: p, p + parts, ...
++    fn share(s: *Sealer, p: usize) void {
++        const j = &s.job;
++        var k = p;
++        while (k < segments(j.len)) : (k += j.parts) {
++            const at = k * segment;
++            const n = @min(j.len - at, segment);
++            const dst = j.dst[at..][0..n];
++            const tag = j.tags[k * tag_len ..][0..tag_len];
++            const npub = nonce(j.counter, @intCast(k));
++            if (j.opening) {
++                // out of the sender's reach first: GCM reads the ciphertext twice (the tag, then the bytes)
++                @memcpy(dst, j.src[at..][0..n]);
++                const want: [tag_len]u8 = tag.*;
++                Aead.decrypt(dst, dst, want, &j.fields, npub, s.keys.in) catch s.bad.store(true, .monotonic);
++            } else {
++                Aead.encrypt(dst, tag, j.src[at..][0..n], &j.fields, npub, s.keys.out);
++            }
++        }
++    }
++};
++
++fn nap() void {
++    if (builtin.os.tag == .windows) return std.atomic.spinLoopHint();
++    const t: std.c.timespec = .{ .sec = 0, .nsec = 20 * std.time.ns_per_us };
++    _ = std.c.nanosleep(&t, null);
++}
++
++const test_slot = 4 * segment;
++const test_wire = headLen(test_slot) + test_slot;
++
++/// Two ranks' sealers over one boot's halves.
++const Pair = struct {
++    a: Sealer,
++    b: Sealer,
++
++    fn start(p: *Pair, boot: u8, helpers: usize) !void {
++        const halves: [2][half_len]u8 = .{ @splat(boot), @splat(boot +% 1) };
++        try p.a.init(derive(0, &halves), test_slot, helpers);
++        errdefer p.a.deinit();
++        try p.b.init(derive(1, &halves), test_slot, helpers);
++    }
++
++    fn deinit(p: *Pair) void {
++        p.a.deinit();
++        p.b.deinit();
++    }
++};
++
++fn fill(bytes: []u8, seed: usize) void {
++    for (bytes, 0..) |*x, i| x.* = @truncate(i *% 31 +% seed *% 7 +% (i >> 9));
++}
++
++const Bufs = struct {
++    plain: [test_slot]u8 = undefined,
++    wire: [test_wire]u8 = undefined,
++    out: [test_slot]u8 = undefined,
++};
++
++fn testBufs() !*Bufs {
++    const b = try std.testing.allocator.create(Bufs);
++    b.* = .{};
++    return b;
++}
++
++const lengths = [_]usize{ 16, 48, segment - 16, segment, segment + 16, 3 * segment, test_slot };
++
++test "link seal: every length round trips in both directions, with and without helpers" {
++    const t = std.testing;
++    const b = try testBufs();
++    defer t.allocator.destroy(b);
++    for ([_]usize{ 0, default_helpers, max_helpers }) |helpers| {
++        var p: Pair = undefined;
++        try p.start(1, helpers);
++        defer p.deinit();
++        for (0..40) |i| {
++            const n = lengths[i % lengths.len];
++            const from = if (i % 3 == 0) &p.b else &p.a;
++            const to = if (i % 3 == 0) &p.a else &p.b;
++            fill(b.plain[0..n], i);
++            const sent = try from.seal(b.plain[0..n], &b.wire);
++            try t.expectEqual(headLen(test_slot) + n, sent);
++            try t.expectEqual(@as(usize, 0), sent % 16);
++            try t.expectEqual(n, try to.open(b.wire[0..], &b.out));
++            try t.expectEqualSlices(u8, b.plain[0..n], b.out[0..n]);
++        }
++    }
++}
++
++test "link seal security: the wire shows no plain bytes, and no slot is sealed like another" {
++    const t = std.testing;
++    const b = try testBufs();
++    defer t.allocator.destroy(b);
++    var p: Pair = undefined;
++    try p.start(1, default_helpers);
++    defer p.deinit();
++    const head = headLen(test_slot);
++    @memset(&b.plain, 'x'); // every segment alike
++    var seen: std.AutoHashMapUnmanaged([16]u8, void) = .empty;
++    defer seen.deinit(t.allocator);
++    // the same bytes over several slots and both directions: no 16-byte block of ciphertext repeats
++    for (0..3) |_| for ([_]*Sealer{ &p.a, &p.b }) |s| {
++        const sent = try s.seal(&b.plain, &b.wire);
++        try t.expect(std.mem.indexOf(u8, b.wire[0..sent], "xxxxxxxx") == null);
++        for (0..4) |k| try t.expect(!(try seen.getOrPut(t.allocator, b.wire[head + k * segment ..][0..16].*)).found_existing);
++    };
++    try t.expectEqual(@as(u64, 3), p.a.sent);
++    try t.expectEqual(@as(u64, 3), p.b.sent);
++}
++
++test "link seal security: nonces never repeat over counters and segments, and each direction and start has its key" {
++    const t = std.testing;
++    var seen: std.AutoHashMapUnmanaged([Aead.nonce_length]u8, void) = .empty;
++    defer seen.deinit(t.allocator);
++    for ([_]u64{ 0, 1, 2, 255, 256, 1 << 32, (1 << 32) + 1, std.math.maxInt(u64) - 1 }) |counter| {
++        for (0..segments(1 << 20)) |k| try t.expect(!(try seen.getOrPut(t.allocator, nonce(counter, @intCast(k)))).found_existing);
++    }
++    const halves: [2][half_len]u8 = .{ @splat(1), @splat(2) };
++    const a = derive(0, &halves);
++    const b = derive(1, &halves);
++    try t.expectEqualSlices(u8, &a.out, &b.in);
++    try t.expectEqualSlices(u8, &b.out, &a.in);
++    try t.expect(!std.mem.eql(u8, &a.out, &a.in));
++    // either rank's half alone changes both keys
++    for (0..2) |r| {
++        var other = halves;
++        other[r][31] ^= 1;
++        const c = derive(0, &other);
++        try t.expect(!std.mem.eql(u8, &a.out, &c.out) and !std.mem.eql(u8, &a.in, &c.in));
++    }
++    // a spent counter seals nothing
++    var s: Sealer = undefined;
++    try s.init(a, 64, 0);
++    defer s.deinit();
++    s.sent = std.math.maxInt(u64);
++    var wire: [256]u8 = undefined;
++    try t.expectError(error.LinkSealSpent, s.seal(&(@as([16]u8, @splat(0))), &wire));
++}
++
++test "link seal security: any altered byte is refused, leaves no plain bytes and ends the sealer" {
++    const t = std.testing;
++    const b = try testBufs();
++    defer t.allocator.destroy(b);
++    const n = 3 * segment + 16;
++    const head = headLen(test_slot);
++    // the fields (magic, length, counter), each used tag, each segment's first and last byte
++    var places: [32]usize = undefined;
++    var np: usize = 0;
++    for ([_]usize{ 0, 4, 5, 8, 15 }) |i| {
++        places[np] = i;
++        np += 1;
++    }
++    for (0..4) |k| {
++        places[np] = fields_len + k * tag_len;
++        places[np + 1] = head + k * segment;
++        places[np + 2] = head + @min((k + 1) * segment, n) - 1;
++        np += 3;
++    }
++    for (places[0..np]) |at| {
++        var p: Pair = undefined;
++        try p.start(1, default_helpers);
++        defer p.deinit();
++        fill(b.plain[0..n], at);
++        _ = try p.a.seal(b.plain[0..n], &b.wire);
++        b.wire[at] ^= 1;
++        @memset(&b.out, 0);
++        if (p.b.open(&b.wire, &b.out)) |_| return error.TestUnexpectedResult else |_| {}
++        try t.expect(std.mem.allEqual(u8, &b.out, 0));
++        b.wire[at] ^= 1; // the true slot, too late
++        try t.expectError(error.LinkSealBroken, p.b.open(&b.wire, &b.out));
++        try t.expectError(error.LinkSealBroken, p.b.seal(b.plain[0..16], &b.wire));
++    }
++}
++
++test "link seal security: a slot replayed, skipped, sent back or from another start does not open" {
++    const t = std.testing;
++    const b = try testBufs();
++    defer t.allocator.destroy(b);
++    const first = try testBufs();
++    defer t.allocator.destroy(first);
++    fill(&b.plain, 3);
++    for (0..4) |case| {
++        var p: Pair = undefined;
++        try p.start(1, 0);
++        defer p.deinit();
++        var later: Pair = undefined;
++        try later.start(9, 0);
++        defer later.deinit();
++        _ = try p.a.seal(&b.plain, &first.wire);
++        _ = try p.a.seal(&b.plain, &b.wire);
++        switch (case) {
++            0 => { // replayed
++                _ = try p.b.open(&first.wire, &b.out);
++                try t.expectError(error.LinkSealBroken, p.b.open(&first.wire, &b.out));
++            },
++            1 => try t.expectError(error.LinkSealBroken, p.b.open(&b.wire, &b.out)), // skipped
++            2 => try t.expectError(error.LinkSealBroken, p.a.open(&first.wire, &b.out)), // sent back
++            else => try t.expectError(error.LinkSealBroken, later.b.open(&first.wire, &b.out)), // another start
++        }
++    }
++}
++
++test "link seal: lengths outside the slot or unpadded are refused, sealing and opening" {
++    const t = std.testing;
++    const b = try testBufs();
++    defer t.allocator.destroy(b);
++    var p: Pair = undefined;
++    try p.start(1, 0);
++    defer p.deinit();
++    for ([_]usize{ 0, 8, 17 }) |n| try t.expectError(error.LinkSealLength, p.a.seal(b.plain[0..n], &b.wire));
++    var small: Sealer = undefined;
++    try small.init(p.a.keys, 64, 0);
++    defer small.deinit();
++    try t.expectError(error.LinkSealLength, small.seal(b.plain[0..80], &b.wire));
++    try t.expectError(error.LinkSealLength, p.a.seal(b.plain[0..64], b.wire[0..64]));
++    try t.expectEqual(@as(u64, 0), p.a.sent);
++    // a claimed length past the slot, unpadded, empty or past the buffer: refused before a byte is opened
++    const sent = try p.a.seal(b.plain[0..64], &b.wire);
++    for ([_]u32{ 0, 24, test_slot + 16, std.math.maxInt(u32) }) |claim| {
++        var bad: Sealer = undefined;
++        try bad.init(p.b.keys, test_slot, 0);
++        defer bad.deinit();
++        var wire: [256]u8 = undefined;
++        @memcpy(wire[0..sent], b.wire[0..sent]);
++        std.mem.writeInt(u32, wire[4..8], claim, .little);
++        try t.expectError(error.LinkSealLength, bad.open(&wire, &b.out));
++    }
++    // a shorter or longer claim that is still a valid length fails the tag
++    for ([_]u32{ 48, 80 }) |claim| {
++        var bad: Sealer = undefined;
++        try bad.init(p.b.keys, test_slot, 0);
++        defer bad.deinit();
++        std.mem.writeInt(u32, b.wire[4..8], claim, .little);
++        try t.expectError(error.LinkSealBroken, bad.open(&b.wire, &b.out));
++    }
++    std.mem.writeInt(u32, b.wire[4..8], 64, .little);
++    try t.expectEqual(@as(usize, 64), try p.b.open(&b.wire, &b.out));
++}
++
++test "link seal: a start is refused for each missing condition" {
++    const t = std.testing;
++    const ok: Facts = .{ .world = 2, .keyed = true, .secret_file = true, .kernel_image = true, .force_host = false, .relay = false, .slot_bytes = 256 * 1024, .max_write = 1 << 20, .hardware = true };
++    try t.expectEqual(@as(?[]const u8, null), refusal(ok));
++    var cases: [10]Facts = @splat(ok);
++    cases[0].world = 1;
++    cases[1].world = 4;
++    cases[2].keyed = false;
++    cases[3].secret_file = false;
++    cases[4].hardware = false;
++    cases[5].kernel_image = false;
++    cases[6].force_host = true;
++    cases[7].relay = true;
++    cases[8].slot_bytes = 1 << 20; // no room for the head
++    cases[9].slot_bytes = 100;
++    for (cases) |c| try t.expect(refusal(c) != null);
++}
+diff --git a/zig/src/fabric/tp/mailbox_ce.cuh b/zig/src/fabric/tp/mailbox_ce.cuh
+index 50100069..bb55ced6 100644
+--- a/zig/src/fabric/tp/mailbox_ce.cuh
++++ b/zig/src/fabric/tp/mailbox_ce.cuh
+@@ -353,6 +353,8 @@ __device__ __forceinline__ uint64_t roce_part(const RoceArgs &a, uint64_t shard,
+ 
+ // Present in images whose RoceArgs carry ``chunk`` (roce.zig refuses TF_TP_ROCE_CHUNKED_KB without it); never launched.
+ extern "C" __global__ void tp_roce_chunk_abi() {}
++// Present in images that chunk a gather with no lens too (``nbytes`` past the slot): --encrypt-link refuses others.
++extern "C" __global__ void tp_roce_fixed_chunk_abi() {}
+ 
+ extern "C" __global__ void __launch_bounds__(512) tp_roce(RoceArgs a) {
+     __shared__ uint32_t s_head[2];  // poison, seq
+@@ -379,10 +381,12 @@ extern "C" __global__ void __launch_bounds__(512) tp_roce(RoceArgs a) {
+     const uint32_t seq = s_head[1];
+     const uint64_t slot = seq & 1u;
+     const bool var = a.mode == kGather && a.lens != nullptr;
+-    const uint64_t off = var ? a.chunk : 0u;
+-    const uint64_t mine = var ? roce_part(a, roce_shard(a, a.rank), off) : a.nbytes;
+-    const uint64_t theirs = var ? roce_part(a, roce_shard(a, 1u - a.rank), off) : a.nbytes;
+-    const uint64_t padded = var ? (mine < 16u ? 16u : (mine + 15u) & ~uint64_t(15u)) : (a.nbytes + 15u) & ~uint64_t(15u);
++    // a gather with no lens past the slot: every shard is nbytes, moved a slot at a time from ``chunk``
++    const bool big = a.mode == kGather && a.lens == nullptr && a.nbytes > a.slot_bytes;
++    const uint64_t off = var || big ? a.chunk : 0u;
++    const uint64_t mine = var || big ? roce_part(a, roce_shard(a, a.rank), off) : a.nbytes;
++    const uint64_t theirs = var || big ? roce_part(a, roce_shard(a, 1u - a.rank), off) : a.nbytes;
++    const uint64_t padded = var ? (mine < 16u ? 16u : (mine + 15u) & ~uint64_t(15u)) : (mine + 15u) & ~uint64_t(15u);
+     if (off != 0u && mine == 0u && theirs == 0u) {
+         return;  // nothing past this offset on either rank: no op, the epoch stays (both ranks skip alike)
+     }
+@@ -394,7 +398,7 @@ extern "C" __global__ void __launch_bounds__(512) tp_roce(RoceArgs a) {
+     }
+ 
+     // 1. stage this block's share into the send slot; the last block to finish rings the doorbell
+-    copy_any<false>(fast, a.send_slots + slot * a.slot_bytes, a.in + off, var ? roce_span(a, mine) : a.nbytes, index,
++    copy_any<false>(fast, a.send_slots + slot * a.slot_bytes, a.in + off, var ? roce_span(a, mine) : mine, index,
+                     stride);
+     __syncthreads();
+     if (tid == 0 && fast) {
+@@ -421,7 +425,7 @@ extern "C" __global__ void __launch_bounds__(512) tp_roce(RoceArgs a) {
+     }
+     if (a.mode == kGather) {
+         copy_any<false>(fast, a.out + static_cast<uint64_t>(a.rank) * a.nbytes + off, a.in + off,
+-                        var ? roce_span(a, mine) : a.nbytes, index, stride);
++                        var ? roce_span(a, mine) : mine, index, stride);
+     }
+ 
+     // 2. every HCA's flag for this slot; fast: poller k of HCA h is thread 32 k + h, started k x stagger ns late
+@@ -460,7 +464,7 @@ extern "C" __global__ void __launch_bounds__(512) tp_roce(RoceArgs a) {
+         switch (a.mode) {
+             case kGather:
+                 copy_any<true>(fast, a.out + static_cast<uint64_t>(1u - a.rank) * a.nbytes + off, inbox,
+-                               var ? roce_span(a, theirs) : a.nbytes, index, stride);
++                               var ? roce_span(a, theirs) : theirs, index, stride);
+                 break;
+             case kExchange:
+                 copy_any<true>(fast, a.out, inbox, a.nbytes, index, stride);
+diff --git a/zig/src/fabric/tp/roce.zig b/zig/src/fabric/tp/roce.zig
+index dde7eae8..70d6c9f3 100644
+--- a/zig/src/fabric/tp/roce.zig
++++ b/zig/src/fabric/tp/roce.zig
+@@ -8,6 +8,8 @@ const sock = @import("sock.zig");
+ const rv = @import("roce_verbs.zig");
+ const shm = @import("roce_shm.zig");
+ const guard = @import("roce_guard.zig");
++const link_seal = @import("link_seal.zig");
++const sealed_wire = @import("roce_sealed.zig");
+ const HostRegister = @import("mailbox.zig").HostRegister;
+ const posix = std.posix;
+ const DevicePtr = collective.DevicePtr;
+@@ -17,11 +19,11 @@ const Error = collective.Error;
+ pub const max_blocks = 16;
+ const threads = 512;
+ const page = std.heap.page_size_min;
+-const flag_stride = 128;
++pub const flag_stride = 128;
+ // region: ctrl [4 KiB], flags [2 slots][2 HCAs] at 128 B, send [2][slot], recv [2][slot] (mailbox.cu's tp_roce)
+ const ctrl_off = 0;
+-const flag_off = 4096;
+-const send_off = 8192;
++pub const flag_off = 4096;
++pub const send_off = 8192;
+ // ctrl words (mailbox.cu): doorbell, padded bytes per slot, completed, abort, proxy failure, a failed wait's record
+ const w_seq = 0;
+ const w_slot_bytes = 4;
+@@ -79,6 +81,8 @@ pub const Options = struct {
+     shm_stripes: u32 = 1,
+     /// Tests: sees every shm post's stripes before the copy.
+     tap: ?*shm.PostTap = null,
++    /// --encrypt-link: every slot is sealed by the proxy, and the NIC sees sealed bytes only.
++    encrypt: bool = false,
+ };
+ 
+ const Wire = union(WireKind) {
+@@ -99,7 +103,7 @@ const Wire = union(WireKind) {
+         }
+     }
+ 
+-    fn hcas(w: *const Wire) u32 {
++    pub fn hcas(w: *const Wire) u32 {
+         return switch (w.*) {
+             .verbs => |v| v.n_hca,
+             .shm => |s| s.stripes,
+@@ -115,9 +119,13 @@ pub const Roce = struct {
+     fast: u32 = 0,
+     /// TF_TP_ROCE_BLOCKS: the largest grid
+     max_grid: u32 = 16,
+-    /// This rank's region (for shm: half of the mapping in `mapping`).
++    /// This rank's region (for shm: half of the mapping in `mapping`). With --encrypt-link no NIC sees it.
+     region: []align(page) u8,
+     mapping: []align(page) u8,
++    /// --encrypt-link: the sealing state and this rank's wire region; `region` is then a mapping of its own.
++    seal: ?*link_seal.Sealer = null,
++    sealed: []align(page) u8 = &.{},
++    rx_seq: u32 = 0,
+     wire: Wire,
+     cpu: ?u32,
+     // device side (absent in host-only use: tests and `tf-tp-test roce-host`)
+@@ -129,6 +137,8 @@ pub const Roce = struct {
+     func: ?cuda.Function = null,
+     /// The kernel image takes `RoceArgs.chunk` (it exports tp_roce_chunk_abi): TF_TP_ROCE_CHUNKED_KB needs it.
+     chunk_abi: bool = false,
++    /// The image chunks a fixed gather too (tp_roce_fixed_chunk_abi): --encrypt-link needs it.
++    fixed_chunk_abi: bool = false,
+     // the proxy thread
+     thread: ?std.Thread = null,
+     running: std.atomic.Value(bool) = .init(false),
+@@ -152,6 +162,8 @@ pub const Roce = struct {
+         const r = try std.heap.page_allocator.create(Roce);
+         errdefer std.heap.page_allocator.destroy(r);
+         r.* = .{ .me = b.rank, .slot_bytes = slot, .timeout_ns = o.timeout_ns, .fast = o.fast, .max_grid = o.blocks, .region = undefined, .mapping = undefined, .wire = undefined, .cpu = o.cpu };
++        if (o.encrypt) try sealed_wire.agreeKey(r, b, slot);
++        errdefer sealed_wire.close(r);
+         // 1. the regions and the wire, each rank alone; every rank learns whether all did
+         const ok = r.openWire(b, o, len) catch |e| blk: {
+             log.warn("[tensorfold] tp roce: rank {d} setup failed: {t}", .{ b.rank, e });
+@@ -193,21 +205,26 @@ pub const Roce = struct {
+     }
+ 
+     fn openWire(r: *Roce, b: *Bootstrap, o: Options, len: usize) !bool {
++        const sealed = r.seal != null;
++        const lay: guard.Layout = if (sealed) sealed_wire.wireLayout(r.slot_bytes) else .{ .send = send_off, .recv = send_off + 2 * r.slot_bytes, .flags = flag_off, .slot = r.slot_bytes, .len = len };
++        if (sealed) r.region = try posix.mmap(null, len, .{ .READ = true, .WRITE = true }, .{ .TYPE = .PRIVATE, .ANONYMOUS = true }, -1, 0);
++        errdefer if (sealed) posix.munmap(r.region);
++        var mine: []align(page) u8 = undefined;
+         switch (o.wire) {
+             .verbs => {
+-                r.mapping = try posix.mmap(null, len, .{ .READ = true, .WRITE = true }, .{ .TYPE = .PRIVATE, .ANONYMOUS = true }, -1, 0);
+-                r.region = r.mapping;
++                r.mapping = try posix.mmap(null, lay.len, .{ .READ = true, .WRITE = true }, .{ .TYPE = .PRIVATE, .ANONYMOUS = true }, -1, 0);
++                mine = r.mapping;
+                 errdefer posix.munmap(r.mapping);
+                 try rv.prepareRegion(r.mapping);
+-                r.wire = .{ .verbs = try rv.VerbsWire.open(o.hcas, r.region, .{ .send = send_off, .recv = send_off + 2 * r.slot_bytes, .flags = flag_off, .slot = r.slot_bytes }, o.traffic_class) };
++                r.wire = .{ .verbs = try rv.VerbsWire.open(o.hcas, mine, .{ .send = lay.send, .recv = lay.recv, .flags = lay.flags, .slot = lay.slot, .private_from = if (sealed) lay.send else 0 }, o.traffic_class) };
+             },
+             .shm => {
+-                r.mapping = try shm.sharedPair(b, len);
+-                r.region = @alignCast(r.mapping[r.me * len ..][0..len]);
+-                const layout: guard.Layout = .{ .send = send_off, .recv = send_off + 2 * r.slot_bytes, .flags = flag_off, .slot = r.slot_bytes, .len = len };
+-                r.wire = .{ .shm = .{ .peer = r.mapping[(1 - r.me) * len ..][0..len], .layout = layout, .local = r.region, .stripes = o.shm_stripes, .tap = o.tap } };
++                r.mapping = try shm.sharedPair(b, lay.len);
++                mine = @alignCast(r.mapping[r.me * lay.len ..][0..lay.len]);
++                r.wire = .{ .shm = .{ .peer = r.mapping[(1 - r.me) * lay.len ..][0..lay.len], .layout = lay, .local = mine, .stripes = o.shm_stripes, .tap = o.tap } };
+             },
+         }
++        if (sealed) r.sealed = mine else r.region = mine;
+         return true;
+     }
+ 
+@@ -241,6 +258,12 @@ pub const Roce = struct {
+         r.module = try cuda.Module.load(d, image);
+         r.func = try r.module.?.function("tp_roce");
+         r.chunk_abi = if (r.module.?.function("tp_roce_chunk_abi")) |_| true else |_| false;
++        r.fixed_chunk_abi = if (r.module.?.function("tp_roce_fixed_chunk_abi")) |_| true else |_| false;
++        if (r.seal != null and !(r.chunk_abi and r.fixed_chunk_abi)) {
++            log.warn("--encrypt-link: the RoCE kernel image cannot chunk every gather (tp_roce_fixed_chunk_abi); rebuild it", .{});
++            r.closeDevice();
++            return false;
++        }
+         return true;
+     }
+ 
+@@ -262,6 +285,7 @@ pub const Roce = struct {
+             .shm => {},
+         }
+         posix.munmap(r.mapping);
++        if (r.seal != null) posix.munmap(r.region);
+     }
+ 
+     /// Regions a failed transport left registered and mapped (the process exit is their only teardown).
+@@ -277,11 +301,13 @@ pub const Roce = struct {
+         if (was_failed or !quiet) {
+             const why = if (was_failed) "failed" else "did not quiesce";
+             log.warn("[tensorfold] tp roce: rank {d}: the transport {s}; region 0x{x} ({d} B) kept registered until exit", .{ r.me, why, @intFromPtr(r.region.ptr), r.region.len });
++            sealed_wire.close(r); // the keys go; the mappings stay
+             _ = kept.fetchAdd(1, .monotonic);
+             return;
+         }
+         r.closeDevice();
+         r.closeWire();
++        sealed_wire.close(r);
+         std.heap.page_allocator.destroy(r);
+     }
+ 
+@@ -355,6 +381,9 @@ pub const Roce = struct {
+         var idle: u64 = 0;
+         while (r.running.load(.monotonic)) {
+             if (r.word(w_abort).load(.monotonic) != 0) return;
++            if (r.seal) |s| if (sealed_wire.receive(r, s) catch |e| return r.fail("sealed op {d} from the peer did not open: {t}", .{ r.rx_seq +% 1, e })) {
++                idle = 0;
++            };
+             const seq = r.word(w_seq).load(.acquire);
+             if (seq == r.last_seq) {
+                 idle += 1;
+@@ -372,7 +401,8 @@ pub const Roce = struct {
+             }) {
+                 const padded = r.word(w_slot_bytes + (s & 1)).load(.acquire);
+                 if (padded == 0 or padded % 16 != 0 or padded > r.slot_bytes) return r.fail("op {d} of {d} bytes", .{ s, padded });
+-                r.wire.post(s & 1, s, padded) catch |e| return r.fail("post of op {d}: {t}", .{ s, e });
++                const sent = if (r.seal) |seal| sealed_wire.sealSlot(r, seal, s & 1, padded) catch |e| return r.fail("sealing op {d}: {t}", .{ s, e }) else padded;
++                r.wire.post(s & 1, s, sent) catch |e| return r.fail("post of op {d}: {t}", .{ s, e });
+                 r.last_seq = s;
+             }
+             r.wire.reap() catch |e| return r.fail("completion: {t}", .{e});
+@@ -389,7 +419,7 @@ pub const Roce = struct {
+ 
+     fn launchAt(r: *Roce, mode: Mode, in: DevicePtr, out: DevicePtr, n: usize, lens: DevicePtr, chunk: u64, stream: collective.Stream) Error!void {
+         if (r.failed()) try r.check();
+-        if (n > r.slot_bytes and (lens == 0 or !r.chunk_abi)) return error.Unsupported;
++        if (n > r.slot_bytes and (if (lens == 0) r.seal == null or !r.fixed_chunk_abi or mode != .gather else !r.chunk_abi)) return error.Unsupported;
+         if (n == 0) return;
+         const d = r.d orelse return error.Unsupported;
+         var a: RoceArgs = .{
+@@ -434,6 +464,13 @@ pub const Roce = struct {
+         while (off < n) : (off += r.slot_bytes) try r.launchAt(.gather, s, o, n, lens, off, stream);
+     }
+ 
++    /// --encrypt-link: `allGatherBytes` past the slot, a slot-sized op at a time, so no gather needs NCCL.
++    pub fn allGatherChunked(r: *Roce, s: DevicePtr, o: DevicePtr, n: usize, stream: collective.Stream) Error!void {
++        if (r.seal == null or !r.fixed_chunk_abi) return error.Unsupported;
++        var off: usize = 0;
++        while (off < n) : (off += r.slot_bytes) try r.launchAt(.gather, s, o, n, 0, off, stream);
++    }
++
+     pub fn exchangeBytes(r: *Roce, s: DevicePtr, o: DevicePtr, n: usize, stream: collective.Stream) Error!void {
+         return r.launch(.exchange, s, o, n, 0, stream);
+     }
+diff --git a/zig/src/fabric/tp/roce_sealed.zig b/zig/src/fabric/tp/roce_sealed.zig
+new file mode 100644
+index 00000000..ee848dd8
+--- /dev/null
++++ b/zig/src/fabric/tp/roce_sealed.zig
+@@ -0,0 +1,77 @@
++//! --encrypt-link's side of the RoCE proxy: the key, the wire region, sealing a send slot and opening the peer's.
++const std = @import("std");
++const builtin = @import("builtin");
++const roce = @import("roce.zig");
++const link_seal = @import("link_seal.zig");
++const guard = @import("roce_guard.zig");
++const Bootstrap = @import("bootstrap.zig").Bootstrap;
++const auth = @import("sys").rank_auth;
++const Roce = roce.Roce;
++
++// All the NIC sees: flags [2][2 HCAs] and recv [2][cell] (the peer writes them), then send [2][cell] (read only).
++const recv_off = 4096;
++
++/// The wire region for plain slots of `slot` bytes.
++pub fn wireLayout(slot: usize) guard.Layout {
++    const cell = std.mem.alignForward(usize, link_seal.headLen(slot) + slot, 4096);
++    const send = recv_off + 2 * cell;
++    return .{ .send = send, .recv = recv_off, .flags = 0, .slot = cell, .len = send + 2 * cell };
++}
++
++/// The key for this start: each rank's fresh random half, over the sealed control link. A collective.
++pub fn agreeKey(r: *Roce, b: *Bootstrap, slot: usize) !void {
++    if (!b.secret.keyed) return error.Unsupported; // the halves would cross in cleartext
++    if (link_seal.headLen(slot) + slot > guard.max_write) return error.WriteTooLarge;
++    var mine = try auth.key.nonce();
++    var blobs: [2][]const u8 = undefined;
++    var buf: [2 * link_seal.half_len]u8 = undefined;
++    defer std.crypto.secureZero(u8, &mine);
++    defer std.crypto.secureZero(u8, &buf);
++    const all = try b.allGather(&mine, &buf, &blobs);
++    var halves: [2][link_seal.half_len]u8 = undefined;
++    defer std.crypto.secureZero(u8, std.mem.asBytes(&halves));
++    for (&halves, all[0..2]) |*h, blob| {
++        if (blob.len != h.len) return error.Protocol;
++        @memcpy(h, blob);
++    }
++    var keys = link_seal.derive(@intCast(r.me), &halves);
++    defer std.crypto.secureZero(u8, std.mem.asBytes(&keys));
++    const s = try std.heap.page_allocator.create(link_seal.Sealer);
++    errdefer std.heap.page_allocator.destroy(s);
++    try s.init(keys, slot, link_seal.default_helpers);
++    r.seal = s;
++}
++
++pub fn close(r: *Roce) void {
++    const s = r.seal orelse return;
++    s.deinit();
++    std.heap.page_allocator.destroy(s);
++    r.seal = null;
++}
++
++/// The send slot's `padded` bytes sealed into the wire region; returns the bytes to post.
++pub fn sealSlot(r: *Roce, s: *link_seal.Sealer, slot: u32, padded: u32) link_seal.Error!u32 {
++    const lay = wireLayout(r.slot_bytes);
++    const plain = r.region[roce.send_off + slot * r.slot_bytes ..][0..padded];
++    return @intCast(try s.seal(plain, r.sealed[lay.send + slot * lay.slot ..][0..lay.slot]));
++}
++
++/// The peer's next slot once every stripe landed: opened into the GPU's receive slot, and only then its flags set.
++pub fn receive(r: *Roce, s: *link_seal.Sealer) link_seal.Error!bool {
++    const seq = r.rx_seq +% 1;
++    const slot: usize = seq & 1;
++    const hcas = r.wire.hcas();
++    for (0..hcas) |h| if (flagAt(r.sealed, 0, slot, h).load(.acquire) != seq) return false;
++    // the NIC's writes before its flag are read after it (libibverbs' barrier from a device)
++    if (comptime builtin.cpu.arch == .aarch64) asm volatile ("dmb oshld" ::: .{ .memory = true });
++    const lay = wireLayout(r.slot_bytes);
++    const out = r.region[roce.send_off + 2 * r.slot_bytes + slot * r.slot_bytes ..][0..r.slot_bytes];
++    _ = try s.open(r.sealed[lay.recv + slot * lay.slot ..][0..lay.slot], out);
++    for (0..hcas) |h| flagAt(r.region, roce.flag_off, slot, h).store(seq, .release);
++    r.rx_seq = seq;
++    return true;
++}
++
++fn flagAt(region: []u8, base: usize, slot: usize, h: usize) *std.atomic.Value(u32) {
++    return @ptrCast(@alignCast(region[base + (slot * 2 + h) * roce.flag_stride ..].ptr));
++}
+diff --git a/zig/src/fabric/tp/roce_test.zig b/zig/src/fabric/tp/roce_test.zig
+index ec6bc4d6..e0ba153f 100644
+--- a/zig/src/fabric/tp/roce_test.zig
++++ b/zig/src/fabric/tp/roce_test.zig
+@@ -8,6 +8,8 @@ const bootstrap = @import("bootstrap.zig");
+ const sock = @import("sock.zig");
+ const reference = @import("reference.zig");
+ const Bootstrap = bootstrap.Bootstrap;
++const auth = @import("sys").rank_auth;
++const config = @import("config.zig");
+ 
+ const Run = struct {
+     port: u16,
+@@ -27,6 +29,10 @@ const Run = struct {
+     chunked: bool = false,
+     /// The shm wire's stripes (2: the verbs wire's split over two HCAs).
+     stripes: u32 = 1,
++    /// --encrypt-link: a keyed group, every slot sealed.
++    encrypt: bool = false,
++    /// Rank 0 alters the last sealed byte of this post on its way.
++    corrupt: ?u32 = null,
+     /// Each rank's shm posts as the tap saw them: how many, and how many left their slot or the region.
+     taps: [2]Tap = .{ .{}, .{} },
+ };
+@@ -36,10 +42,19 @@ const Tap = struct {
+     posts: u32 = 0,
+     outside: u32 = 0,
+     tap: shm.PostTap = undefined,
++    /// The rank's sealed region and the post to alter in it.
++    local: []u8 = &.{},
++    corrupt: ?u32 = null,
++    /// Posts whose plain bytes showed in the sealed region.
++    plain_seen: u32 = 0,
+ 
+     fn seen(ctx: *anyopaque, l: guard.Layout, slot: u32, padded: u32, s: []const guard.Stripe) void {
+         const t: *Tap = @ptrCast(@alignCast(ctx));
+         t.posts += 1;
++        if (t.corrupt) |k| if (k == t.posts) {
++            const x = s[s.len - 1];
++            t.local[x.local + x.len - 1] ^= 1;
++        };
+         var sum: u64 = 0;
+         for (s) |x| {
+             sum += x.len;
+@@ -56,14 +71,17 @@ fn rank(run: *Run, me: u32, lfd: sock.Fd) void {
+ }
+ 
+ fn body(run: *Run, me: u32, lfd: sock.Fd) ?anyerror {
+-    var b = (if (me == 0) Bootstrap.acceptOn(lfd, 2, 5 * std.time.ns_per_s) else Bootstrap.open(.{ .world = 2, .rank = 1, .link_port = run.port, .connect_timeout_ns = 5 * std.time.ns_per_s })) catch |e| return e;
++    const key: auth.Secret = if (run.encrypt) auth.Secret.fromBytes("a fictional group key of 32 bytes!!") catch |e| return e else .none;
++    var b = (if (me == 0) Bootstrap.acceptWith(lfd, 2, 5 * std.time.ns_per_s, key) else Bootstrap.open(.{ .world = 2, .rank = 1, .link_port = run.port, .connect_timeout_ns = 5 * std.time.ns_per_s, .secret = key })) catch |e| return e;
+     defer b.close();
+     var spec: [1]rv.HcaSpec = .{.{}};
+     if (run.wire == .verbs) _ = rv.parseSpecs(run.devs[me], @ptrCast(&spec)) catch |e| return e;
+     const mine = &run.taps[me];
+     mine.tap = .{ .ctx = mine, .seen = Tap.seen };
+-    const r = roce.Roce.init(null, &b, "", .{ .wire = run.wire, .hcas = if (run.wire == .verbs) &spec else &.{}, .max_bytes = run.max_bytes, .timeout_ns = run.timeout_ns, .shm_stripes = run.stripes, .tap = &mine.tap }) catch |e| return e;
++    const r = roce.Roce.init(null, &b, "", .{ .wire = run.wire, .hcas = if (run.wire == .verbs) &spec else &.{}, .max_bytes = run.max_bytes, .timeout_ns = run.timeout_ns, .shm_stripes = run.stripes, .tap = &mine.tap, .encrypt = run.encrypt }) catch |e| return e;
+     defer r.deinit();
++    mine.local = r.sealed;
++    if (me == 0) mine.corrupt = run.corrupt;
+     var abort_thread: ?std.Thread = null;
+     defer if (abort_thread) |t| t.join();
+     var in: [64 * 1024]u8 = undefined;
+@@ -148,6 +166,32 @@ test "chunked gathers over the shm wire: strides up to four slots in slot-sized
+     }
+ }
+ 
++test "--encrypt-link over the shm wire: 2,000 gathers of every size up to two segments, striped, bit for bit" {
++    var run: Run = .{ .port = 0, .wire = .shm, .ops = 2000, .var_lens = true, .stripes = 2, .encrypt = true, .max_bytes = 64 * 1024 };
++    try twoRanks(&run);
++    for (run.errs) |e| if (e) |err| return err;
++    try std.testing.expectEqual([2]u32{ 2000, 2000 }, run.done);
++    for (run.taps) |t| {
++        try std.testing.expectEqual(@as(u32, 2000), t.posts);
++        try std.testing.expectEqual(@as(u32, 0), t.outside);
++    }
++}
++
++test "--encrypt-link chunked gathers over the shm wire: four slots a shard, sealed one op at a time" {
++    var run: Run = .{ .port = 0, .wire = .shm, .ops = 2000, .chunked = true, .stripes = 2, .encrypt = true };
++    try twoRanks(&run);
++    for (run.errs) |e| if (e) |err| return err;
++    try std.testing.expectEqual([2]u32{ 2000, 2000 }, run.done);
++}
++
++test "--encrypt-link security: a sealed byte altered on the wire aborts the receiving rank before its GPU flag" {
++    var run: Run = .{ .port = 0, .wire = .shm, .ops = 50, .stripes = 2, .encrypt = true, .corrupt = 20, .timeout_ns = 500 * std.time.ns_per_ms };
++    try twoRanks(&run);
++    try std.testing.expectEqual(@as(?anyerror, error.Aborted), run.errs[1]);
++    try std.testing.expectEqual(@as(u32, 19), run.done[1]);
++    try std.testing.expect(run.errs[0] != null);
++}
++
+ test "a peer that stops makes the waiting rank time out, and abort ends a wait at once" {
+     var run: Run = .{ .port = 0, .wire = .shm, .ops = 50, .stop_after = 20, .timeout_ns = 100 * std.time.ns_per_ms };
+     try twoRanks(&run);
+@@ -171,3 +215,26 @@ test "the RoCE protocol over verbs (TF_TP_ROCE_TEST_HCA=dev0,dev1: soft-RoCE or
+     for (run.errs) |e| if (e) |err| return err;
+     try std.testing.expectEqual([2]u32{ 2000, 2000 }, run.done);
+ }
++
++test "--encrypt-link forces the sealed path, refuses what it cannot seal, and both ranks must ask for it" {
++    const t = std.testing;
++    const key = try auth.Secret.fromBytes("a fictional group key of 32 bytes!!");
++    const asked: config.Config = .{ .encrypt_link = true, .secret = key, .failfast = false };
++    const c = try asked.sealedLink(true, false);
++    try t.expectEqual(config.Backend.roce, c.backend);
++    try t.expectEqual(config.Fallback.@"error", c.roce_fallback);
++    try t.expectEqual(@as(usize, std.math.maxInt(usize)), c.roce_chunked_bytes);
++    try t.expect(c.failfast and c.encrypt_link);
++    var other = asked;
++    other.world = 4;
++    try t.expectError(error.BadSetting, other.sealedLink(true, false));
++    other = asked;
++    other.secret = .none;
++    other.own_key = true;
++    try t.expectError(error.BadSetting, other.sealedLink(true, false));
++    try t.expectError(error.BadSetting, asked.sealedLink(false, false));
++    try t.expectError(error.BadSetting, asked.sealedLink(true, true));
++    var plain = asked;
++    plain.encrypt_link = false;
++    try t.expect(!std.mem.eql(u8, &asked.digest(), &plain.digest()));
++}
+diff --git a/zig/src/fabric/tp/roce_verbs.zig b/zig/src/fabric/tp/roce_verbs.zig
+index bded1ee9..277d7c0e 100644
+--- a/zig/src/fabric/tp/roce_verbs.zig
++++ b/zig/src/fabric/tp/roce_verbs.zig
+@@ -89,6 +89,8 @@ const Hca = struct {
+     ctx: *abi.Context,
+     pd: *abi.Pd,
+     mr: *abi.Mr,
++    /// --encrypt-link: the send slots' own MR, which grants the peer nothing; null: `mr` covers them.
++    send_mr: ?*abi.Mr = null,
+     cq: *abi.Cq,
+     qp: *abi.Qp,
+     gid_index: u8,
+@@ -196,6 +198,8 @@ pub const VerbsWire = struct {
+     send_off: usize,
+     slot_bytes: usize,
+     region: []u8,
++    /// The offset from which `region` is registered for local reads only (0: the peer may write all of it).
++    private_from: usize = 0,
+     posted: u64 = 0,
+     /// The most stripe bytes in flight at once (posted, not completed), for tests and reports.
+     peak: std.atomic.Value(u64) = .init(0),
+@@ -205,9 +209,9 @@ pub const VerbsWire = struct {
+     flushed: u64 = 0,
+ 
+     /// Opens the HCAs, registers `region` on each and creates the queue pairs (INIT); `record` then goes to the peer.
+-    pub fn open(specs: []const HcaSpec, region: []u8, layout: struct { send: usize, recv: usize, flags: usize, slot: usize }, traffic_class: u8) !VerbsWire {
++    pub fn open(specs: []const HcaSpec, region: []u8, layout: struct { send: usize, recv: usize, flags: usize, slot: usize, private_from: usize = 0 }, traffic_class: u8) !VerbsWire {
+         if (specs.len == 0 or specs.len > max_hcas) return error.NoHca;
+-        var w: VerbsWire = .{ .v = try Verbs.open(null), .traffic_class = traffic_class, .recv_off = layout.recv, .flag_off = layout.flags, .send_off = layout.send, .slot_bytes = layout.slot, .region = region };
++        var w: VerbsWire = .{ .v = try Verbs.open(null), .traffic_class = traffic_class, .recv_off = layout.recv, .flag_off = layout.flags, .send_off = layout.send, .slot_bytes = layout.slot, .region = region, .private_from = layout.private_from };
+         errdefer w.close();
+         for (specs) |s| {
+             try w.openHca(s);
+@@ -232,11 +236,19 @@ pub const VerbsWire = struct {
+         const gid = try w.v.gid(ctx, 1, gi);
+         const pd = api.ibv_alloc_pd(ctx) orelse return error.VerbsFailed;
+         errdefer _ = api.ibv_dealloc_pd(pd);
+-        const mr = api.ibv_reg_mr(pd, w.region.ptr, w.region.len, abi.access_local_write | abi.access_remote_write) orelse {
++        const writable = if (w.private_from > 0) w.private_from else w.region.len;
++        const mr = api.ibv_reg_mr(pd, w.region.ptr, writable, abi.access_local_write | abi.access_remote_write) orelse {
+             log.warn("tp roce: ibv_reg_mr on {s} failed (memlock limit? ulimit -l unlimited)", .{name});
+             return error.VerbsFailed;
+         };
+         errdefer _ = api.ibv_dereg_mr(mr);
++        const send_mr: ?*abi.Mr = if (w.private_from == 0) null else api.ibv_reg_mr(pd, w.region.ptr + w.private_from, w.region.len - w.private_from, 0) orelse {
++            log.warn("tp roce: ibv_reg_mr of the send slots on {s} failed (memlock limit? ulimit -l unlimited)", .{name});
++            return error.VerbsFailed;
++        };
++        errdefer if (send_mr) |m| {
++            _ = api.ibv_dereg_mr(m);
++        };
+         const cq = api.ibv_create_cq(ctx, send_depth, null, null, 0) orelse return error.VerbsFailed;
+         errdefer _ = api.ibv_destroy_cq(cq);
+         var init: abi.QpInitAttr = .{ .send_cq = cq, .recv_cq = cq, .cap = .{ .max_send_wr = send_depth, .max_recv_wr = 1, .max_send_sge = 1, .max_recv_sge = 1, .max_inline_data = 16 }, .qp_type = abi.qpt_rc };
+@@ -248,7 +260,7 @@ pub const VerbsWire = struct {
+         }
+         var a: abi.QpAttr = .{ .qp_state = abi.qps_init, .port_num = 1, .qp_access_flags = abi.access_remote_write };
+         if (api.ibv_modify_qp(qp, &a, abi.mask.state | abi.mask.pkey_index | abi.mask.port | abi.mask.access_flags) != 0) return error.VerbsFailed;
+-        w.hcas[w.n_hca] = .{ .ctx = ctx, .pd = pd, .mr = mr, .cq = cq, .qp = qp, .gid_index = gi, .gid = gid.raw, .mtu = @intCast(port.active_mtu), .lid = port.lid };
++        w.hcas[w.n_hca] = .{ .ctx = ctx, .pd = pd, .mr = mr, .send_mr = send_mr, .cq = cq, .qp = qp, .gid_index = gi, .gid = gid.raw, .mtu = @intCast(port.active_mtu), .lid = port.lid };
+         w.n_hca += 1;
+         log.info("[tensorfold] tp roce: {s} GID {d} ({d}.{d}.{d}.{d}), MTU enum {d}", .{ name, gi, gid.raw[12], gid.raw[13], gid.raw[14], gid.raw[15], port.active_mtu });
+     }
+@@ -259,6 +271,7 @@ pub const VerbsWire = struct {
+             _ = api.ibv_destroy_qp(h.qp);
+             _ = api.ibv_destroy_cq(h.cq);
+             _ = api.ibv_dereg_mr(h.mr);
++            if (h.send_mr) |m| _ = api.ibv_dereg_mr(m);
+             _ = api.ibv_dealloc_pd(h.pd);
+             _ = api.ibv_close_device(h.ctx);
+         }
+@@ -387,7 +400,7 @@ pub const VerbsWire = struct {
+             while (h.outstanding >= ring_len) try w.reapHca(h);
+             var flag_sge: abi.Sge = .{ .addr = @intFromPtr(&seq_copy), .length = 4, .lkey = 0 };
+             var flag_wr: abi.SendWr = .{ .wr_id = seq, .sg_list = @ptrCast(&flag_sge), .num_sge = 1, .opcode = abi.wr_rdma_write, .send_flags = abi.send_signaled | abi.send_inline, .remote_addr = w.peer_region + s.flag, .rkey = w.peer_rkey[i] };
+-            var data_sge: abi.Sge = .{ .addr = @intFromPtr(w.region.ptr) + s.local, .length = s.len, .lkey = h.mr.lkey };
++            var data_sge: abi.Sge = .{ .addr = @intFromPtr(w.region.ptr) + s.local, .length = s.len, .lkey = (h.send_mr orelse h.mr).lkey };
+             var data_wr: abi.SendWr = .{ .wr_id = seq, .next = &flag_wr, .sg_list = @ptrCast(&data_sge), .num_sge = 1, .opcode = abi.wr_rdma_write, .send_flags = 0, .remote_addr = w.peer_region + s.remote, .rkey = w.peer_rkey[i] };
+             var bad: ?*abi.SendWr = null;
+             const first: *abi.SendWr = if (s.len > 0) &data_wr else &flag_wr;
+diff --git a/zig/src/fabric/tp/tp.zig b/zig/src/fabric/tp/tp.zig
+index 99f87b4a..a3c52279 100644
+--- a/zig/src/fabric/tp/tp.zig
++++ b/zig/src/fabric/tp/tp.zig
+@@ -26,6 +26,7 @@ pub const RoceLink = @import("roce_link.zig").Link;
+ pub const roce_verbs = @import("roce_verbs.zig");
+ pub const roce_pick = @import("roce_pick.zig");
+ pub const planlink = @import("planlink.zig");
++pub const link_seal = @import("link_seal.zig");
+ pub const Verbs = @import("verbs").Verbs;
+ 
+ pub const Collective = collective.Collective;
+@@ -51,7 +52,10 @@ pub const Session = struct {
+     /// Brings this rank up in place; `kernel_image` is mailbox.cu's fatbin, empty sends those backends to NCCL.
+     pub fn open(s: *Session, d: *const cuda.Driver, requested: Config, kernel_image: []const u8) !void {
+         var cfg = requested.resolved();
+-        if (try cuda.peer_fabric_policy.forceHost()) cfg.backend = .nccl;
++        const force_host = try cuda.peer_fabric_policy.forceHost();
++        if (cfg.encrypt_link) {
++            cfg = try cfg.sealedLink(kernel_image.len > 0, force_host);
++        } else if (force_host) cfg.backend = .nccl;
+         var b = try Bootstrap.open(cfg);
+         defer b.close();
+         try b.agree(&cfg.digest(), "settings (TF_TP_WORLD, TF_COMM_BACKEND, TF_TP_MAILBOX_MAX_KB, TF_TP_ROCE_RELAY_MAX_KB, TF_TP_ROCE_CHUNKED_KB, TF_TP_FAILFAST, TF_TP_ROCE_WIRE / _FALLBACK, TF_GRAPH_CACHE)");
+@@ -94,6 +98,7 @@ pub const Session = struct {
+             s.fate.?.onFail(.{ .ctx = s, .call = abortHook });
+             try s.fate.?.start();
+         }
++        if (cfg.encrypt_link) log.info("[tensorfold] tp: --encrypt-link: every gather crosses RoCE sealed with AES-256-GCM, under a key made at this start", .{});
+         log.info("[tensorfold] tp: rank {d} of {d} up ({t}, NCCL {d}, fail-fast {s}, roce fast {s}: {d} poller(s), stagger {d} ns)", .{ cfg.rank, cfg.world, s.comm().kind(), v, if (cfg.failfast) "on" else "off", if (cfg.roce_fast & 1 != 0) "on" else "off", (cfg.roce_fast >> 8) & 0xff, cfg.roce_fast >> 16 });
+     }
+ 
+@@ -103,7 +108,7 @@ pub const Session = struct {
+         var specs: [roce_verbs.max_hcas]roce_verbs.HcaSpec = undefined;
+         var n_specs: usize = 0;
+         if (cfg.roce_wire == .verbs) n_specs = try roce_pick.resolve(cfg, b, &specs);
+-        const opts: roce.Options = .{ .wire = if (cfg.roce_wire == .shm) .shm else .verbs, .hcas = specs[0..n_specs], .traffic_class = cfg.roce_tc, .cpu = roce_cpu, .max_bytes = cfg.mailbox_max_bytes, .timeout_ns = cfg.mailbox_timeout_ns, .fast = cfg.roce_fast, .blocks = cfg.roce_blocks };
++        const opts: roce.Options = .{ .wire = if (cfg.roce_wire == .shm) .shm else .verbs, .hcas = specs[0..n_specs], .traffic_class = cfg.roce_tc, .cpu = roce_cpu, .max_bytes = cfg.mailbox_max_bytes, .timeout_ns = cfg.mailbox_timeout_ns, .fast = cfg.roce_fast, .blocks = cfg.roce_blocks, .encrypt = cfg.encrypt_link };
+         const r = roce.Roce.init(d, b, image, opts) catch |e| return s.roceFallback(e);
+         s.roce = r;
+         if (cfg.roce_chunked_bytes > 0 and !r.chunk_abi) {
+@@ -112,7 +117,7 @@ pub const Session = struct {
+             s.roce = null;
+             return error.ChunkAbiMissing;
+         }
+-        s.route = .{ .small = .{ .roce = r }, .nccl = &s.nccl, .max_bytes = cfg.mailbox_max_bytes, .chunked_bytes = cfg.roce_chunked_bytes };
++        s.route = .{ .small = .{ .roce = r }, .nccl = &s.nccl, .max_bytes = cfg.mailbox_max_bytes, .chunked_bytes = cfg.roce_chunked_bytes, .sealed = cfg.encrypt_link };
+         try @import("peer_probe.zig").verify(s, d);
+         const good = probe(s, d) catch false;
+         var blobs: [bootstrap.max_ranks][]const u8 = undefined;
+@@ -227,6 +232,7 @@ test {
+     _ = roce_verbs;
+     _ = roce_pick;
+     _ = planlink;
++    _ = link_seal;
+     _ = @import("roce_guard.zig");
+     _ = @import("roce_multi_guard.zig");
+     _ = @import("roce_multi_pairs.zig");
+diff --git a/zig/src/families/deepseek_v41/cuda_model.zig b/zig/src/families/deepseek_v41/cuda_model.zig
+index 7c2a61f6..6beeddf3 100644
+--- a/zig/src/families/deepseek_v41/cuda_model.zig
++++ b/zig/src/families/deepseek_v41/cuda_model.zig
+@@ -170,7 +170,6 @@ pub const Model = struct {
+         m.arena = std.heap.ArenaAllocator.init(gpa);
+         errdefer if (!keep_owner) m.arena.deinit();
+         const a = m.arena.allocator();
+-        const cwd = std.Io.Dir.cwd();
+         m.tcfg = if (o.place) |p| try p.config() else try tp.Config.fromEnv();
+         // Replay and cone join the TP agreement; full retains the default digest.
+         const pk = @import("serve_knobs.zig");
+@@ -196,10 +195,7 @@ pub const Model = struct {
+         m.stream = try cuda.Stream.init(&m.driver, true);
+         m.kernels = try dk.Kernels.load(&m.ctx);
+         // TF_TP_KERNEL_IMAGE: the mailbox / RoCE kernels (TF_COMM_BACKEND=roce: the hybrid); unset: NCCL alone
+-        const image: []const u8 = if (@import("sys").environment.Process.get(.{}, "TF_TP_KERNEL_IMAGE")) |p|
+-            try cwd.readFileAllocOptions(io, p, a, .limited(1 << 26), .@"16", null)
+-        else
+-            &.{};
++        const image = try @import("rank_place.zig").kernelImage(a, io, m.tcfg.encrypt_link, o.stage_rank != null or o.front_stage);
+         try m.session.open(&m.driver, m.tcfg, image);
+         var inventory_group: cuda.tp_group.Group = .{ .lib = m.session.lib, .comm = m.session.nccl.comm, .rank = m.session.nccl.me, .world = m.session.nccl.size };
+         m.benchmark_group = try @import("core").benchmark_group.cuda(a, io, &m.ctx, &inventory_group, m.stream);
+diff --git a/zig/src/families/deepseek_v41/rank_place.zig b/zig/src/families/deepseek_v41/rank_place.zig
+index ce55ae97..184ceac9 100644
+--- a/zig/src/families/deepseek_v41/rank_place.zig
++++ b/zig/src/families/deepseek_v41/rank_place.zig
+@@ -8,11 +8,12 @@ pub const Place = struct {
+     rank: u32,
+     master: ?[]const u8 = null,
+     port: u16,
++    encrypt_link: bool = false,
+ 
+     /// The place serve's flags name (--tp, --rank or --confidential, one rank); null: the TF_TP_* settings as before.
+     pub fn of(o: api.Open) ?Place {
+-        if (!o.given.tp and !o.given.rank and !o.confidential) return null; // the transport's own default is two ranks
+-        return .{ .world = o.tp, .rank = o.rank, .master = if (o.master.len > 0) o.master else null, .port = o.master_port };
++        if (!o.given.tp and !o.given.rank and !o.confidential and !o.encrypt_link) return null; // the transport's own default is two ranks
++        return .{ .world = o.tp, .rank = o.rank, .master = if (o.master.len > 0) o.master else null, .port = o.master_port, .encrypt_link = o.encrypt_link };
+     }
+ 
+     /// --master without --tp or --rank: the TF_TP_* place would drop it, so it is refused by name.
+@@ -24,6 +25,7 @@ pub const Place = struct {
+     pub fn config(p: Place) !tp.Config {
+         var c = try tp.Config.fromEnvFor(p.world, p.rank);
+         if (p.master) |m| c.master = m;
++        c.encrypt_link = p.encrypt_link;
+         if (@import("sys").environment.Process.get(.{}, "TF_TP_PORT") == null) {
+             if (p.port < 1 or p.port > 65535 - 8) return error.BadSetting;
+             c.port = p.port;
+@@ -33,6 +35,15 @@ pub const Place = struct {
+     }
+ };
+ 
++/// TF_TP_KERNEL_IMAGE's RoCE kernels; unset: none, or under --encrypt-link the built-in ones (no TF_* there).
++pub fn kernelImage(a: std.mem.Allocator, io: std.Io, encrypt_link: bool, staged: bool) ![]const u8 {
++    // their own links are not sealed
++    if (encrypt_link and staged) return error.EncryptLinkPipelineStage;
++    if (@import("sys").environment.Process.get(.{}, "TF_TP_KERNEL_IMAGE")) |p|
++        return std.Io.Dir.cwd().readFileAllocOptions(io, p, a, .limited(1 << 26), .@"16", null);
++    return if (encrypt_link) @import("tp_kernel").mailbox else &.{};
++}
++
+ test "DeepSeek rank place: serve's rank flags name it, and without them the TF_TP_* settings do" {
+     const env = @import("sys").environment.Process{};
+     if (env.get("TF_TP_PORT") != null or env.get("TF_TP_PLAN_PORT") != null) return error.SkipZigTest; // they name the ports
+@@ -55,6 +66,10 @@ test "DeepSeek rank place: serve's rank flags name it, and without them the TF_T
+     const confidential = Place.of(.{ .dir = "d", .model_type = "deepseek_v41", .confidential = true }).?;
+     try std.testing.expectEqual(@as(u32, 1), (try confidential.config()).world);
+     try std.testing.expectEqual(@as(u32, 0), (try confidential.config()).rank);
++    // --encrypt-link reaches the transport, and alone places one rank, which the transport then refuses
++    const sealed = Place.of(.{ .dir = "d", .model_type = "deepseek_v41", .encrypt_link = true }).?;
++    try std.testing.expect((try sealed.config()).encrypt_link);
++    try std.testing.expectEqual(@as(u32, 1), (try sealed.config()).world);
+     // a rank outside the world is refused by the transport's own check
+     try std.testing.expectError(error.BadSetting, (Place{ .world = 1, .rank = 1, .port = 29551 }).config());
+     // --master alone would be dropped for the TF_TP_* place: refused by name, and taken with --tp
+diff --git a/zig/src/families/deepseek_v41/serve_engine.zig b/zig/src/families/deepseek_v41/serve_engine.zig
+index 77a27224..b9c9f8e5 100644
+--- a/zig/src/families/deepseek_v41/serve_engine.zig
++++ b/zig/src/families/deepseek_v41/serve_engine.zig
+@@ -44,6 +44,8 @@ fn startupLine(text: []const u8) void {
+ pub const backends: []const []const u8 = &.{"cuda"};
+ /// --tp, --rank, --master, --master-port and --rank-secret: the ranks named on the command line (rankPlace)
+ pub const serves: []const []const u8 = &.{"--tp"};
++/// --encrypt-link: this engine's collectives have a sealed path (server/engines.zig refuses it elsewhere).
++pub const encrypts_link = true;
+ pub const families: []const api.Family = &.{.{ .model_type = "deepseek_v41", .formats = &.{ "exl3", "fp8" }, .raw_text = false }};
+ 
+ pub fn chip(_: Allocator) ?[]const u8 {
+diff --git a/zig/src/platform/load_policy.zig b/zig/src/platform/load_policy.zig
+index b3bacc7d..de19aeab 100644
+--- a/zig/src/platform/load_policy.zig
++++ b/zig/src/platform/load_policy.zig
+@@ -12,6 +12,12 @@ pub const runtime_names = [_][]const u8{
+ };
+ 
+ var confined: std.atomic.Value(bool) = .init(false);
++var verbs: std.atomic.Value(bool) = .init(false);
++
++/// --encrypt-link's RoCE wire needs the system's verbs library too; its name joins the list, on Linux only.
++pub fn allowVerbs() void {
++    verbs.store(true, .release);
++}
+ /// How many loads the policy has refused, so a test sees a load it never reached the loader for.
+ pub var refusals: std.atomic.Value(u32) = .init(0);
+ var folder_bytes: [2][std.fs.max_path_bytes]u8 = undefined;
+@@ -37,6 +43,7 @@ fn copy(i: usize, path: []const u8) []const u8 {
+ /// Tests only: back to unconfined, so one test's confinement doesn't refuse the next test's loads.
+ pub fn release() void {
+     confined.store(false, .release);
++    verbs.store(false, .release);
+ }
+ 
+ pub fn isConfined() bool {
+@@ -56,7 +63,7 @@ pub fn allows(path: []const u8) bool {
+ pub fn allowedIn(engine: []const []const u8, path: []const u8) bool {
+     if (std.mem.indexOfScalar(u8, path, '/') == null) {
+         for (runtime_names) |name| if (std.mem.eql(u8, path, name)) return true;
+-        return false;
++        return builtin.os.tag == .linux and verbs.load(.acquire) and std.mem.eql(u8, path, "libibverbs.so.1");
+     }
+     var buf: [std.fs.max_path_bytes]u8 = undefined;
+     const at_exe = "@executable_path/";
+diff --git a/zig/src/server/cli_args.zig b/zig/src/server/cli_args.zig
+index bc6b1014..78c22441 100644
+--- a/zig/src/server/cli_args.zig
++++ b/zig/src/server/cli_args.zig
+@@ -135,6 +135,8 @@ pub const Args = struct {
+     rank_given: bool = false,
+     master: []const u8 = "",
+     master_port: u16 = 29551,
++    encrypt_link: bool = false, // seal the ranks' tensor traffic (fabric/tp/link_seal.zig)
++    rank_secret: bool = false, // --rank-secret named a key file
+     policy: []const u8 = "", // every --policy joined by commas
+     // DeepSeek-V4.1's start-up inputs (cli_dsv41.zig): each also sets the setting its engine reads
+     dsv41_assets: ?[]const u8 = null,
+diff --git a/zig/src/server/cli_gpu_flags.zig b/zig/src/server/cli_gpu_flags.zig
+index c8d22959..c5cdfe8b 100644
+--- a/zig/src/server/cli_gpu_flags.zig
++++ b/zig/src/server/cli_gpu_flags.zig
+@@ -12,7 +12,7 @@ const int = cli.int;
+ const float = cli.float;
+ const gib = cli.gib;
+ 
+-pub const flags = [_]cli.Flag{ .{ .name = "--rank-secret", .path = true, .native = cli.served("--tp") }, .{ .name = "--auto-serve-tuner", .native = true }, .{ .name = "--autotune-serve", .kind = .store_true, .native = true } };
++pub const flags = [_]cli.Flag{ .{ .name = "--rank-secret", .path = true, .native = cli.served("--tp") }, .{ .name = "--auto-serve-tuner", .native = true }, .{ .name = "--autotune-serve", .kind = .store_true, .native = true }, .{ .name = "--encrypt-link", .kind = .store_true, .native = cli.served("--tp") } };
+ 
+ /// The CUDA build's --device, --segments and --precision; false for any other flag.
+ pub fn cudaFlag(a: Allocator, out: *Args, name: []const u8, v: []const u8, u: *Usage) error{ Usage, OutOfMemory }!bool {
+@@ -76,6 +76,9 @@ pub fn gpuFlag(a: Allocator, out: *Args, name: []const u8, v: []const u8, u: *Us
+         const path = try a.dupeSentinel(u8, v, 0);
+         _ = auth.Secret.fromFile(path) catch |e| return fail(u, a, "argument --rank-secret: {s}: '{s}'", .{ auth.explain(e) orelse @errorName(e), v });
+         if (sys.env.setenv(auth.env_name, path, 1) != 0) return fail(u, a, "argument --rank-secret: the environment could not be set", .{});
++        out.rank_secret = true;
++    } else if (is(name, "--encrypt-link")) {
++        out.encrypt_link = true;
+     } else if (is(name, "--embedding-residency")) {
+         out.embedding_residency = std.meta.stringToEnum(api.EmbeddingResidency, v) orelse return fail(u, a, "argument --embedding-residency: auto, device, or host: '{s}'", .{v});
+     } else if (is(name, "--mtp-drafts")) {
+@@ -145,6 +148,9 @@ test "security: --rank-secret takes only a key file its owner alone can read, an
+         _ = c.close(fd);
+         if (mode == 0o600) {
+             try std.testing.expect(try gpuFlag(a, &args, "--rank-secret", path, &u));
++            try std.testing.expect(args.rank_secret and !args.encrypt_link);
++            try std.testing.expect(try gpuFlag(a, &args, "--encrypt-link", "", &u));
++            try std.testing.expect(args.encrypt_link);
+             try std.testing.expectEqualStrings(path, sys.getenv(auth.env_name).?);
+             try std.testing.expect((try auth.Secret.fromEnv()).keyed);
+         } else {
+diff --git a/zig/src/server/cli_request.zig b/zig/src/server/cli_request.zig
+index e755af74..fafa9ee2 100644
+--- a/zig/src/server/cli_request.zig
++++ b/zig/src/server/cli_request.zig
+@@ -69,6 +69,7 @@ pub fn request(a: Allocator, dir: []const u8, model_type: []const u8, args: Args
+         .given = .{ .tp = args.tp_given, .rank = args.rank_given },
+         .master = args.master,
+         .master_port = args.master_port,
++        .encrypt_link = args.encrypt_link,
+         .policy = args.policy,
+         .vision = if (args.vision) .{ .image_tokens = args.vision_image_tokens, .image_tokens_set = args.vision_image_tokens_set, .max_images = args.vision_max_images, .max_videos = args.vision_max_videos, .video_tokens = args.vision_video_tokens, .image_share = args.vision_image_share } else null,
+         .myelin = args.myelin,
+diff --git a/zig/src/server/confidential.zig b/zig/src/server/confidential.zig
+index 60b8bfff..470563b5 100644
+--- a/zig/src/server/confidential.zig
++++ b/zig/src/server/confidential.zig
+@@ -47,7 +47,7 @@ pub fn kept(args: cli.Args) ?[]const u8 {
+         .{ "--compact-memory", args.compact_memory != null },
+         .{ "--fsr-route-trace", args.fsr_trace != null },
+         .{ "--cortheon", args.cortheon },
+-        .{ "--tp", args.tp > 1 }, // prompt token ids go to the other ranks
++        .{ "--tp", args.tp > 1 and !sealedPair(args) }, // prompt token ids and tensors go to the other ranks
+         .{ "--speed-up", args.speed_up != null }, // and to the other Mac
+         .{ "--vision-urls", args.vision_urls }, // a request's URL, path and query fetched over the network
+         .{ "--vision-pdf", args.vision_pdf }, // a request's PDF parsed in a child process, which no deny-attach covers
+@@ -66,6 +66,11 @@ pub fn kept(args: cli.Args) ?[]const u8 {
+     return null;
+ }
+ 
++/// Two ranks whose links are all sealed: --encrypt-link's tensor path, and the TCP links under --rank-secret.
++fn sealedPair(args: cli.Args) bool {
++    return args.tp == 2 and args.encrypt_link and args.rank_secret;
++}
++
+ /// The refused variables `env` sets, sorted by name; their values are never read.
+ pub fn settings(a: Allocator, env: *const std.process.Environ.Map) ![]const []const u8 {
+     var names: std.ArrayList([]const u8) = .empty;
+@@ -218,6 +223,7 @@ pub fn enforceWith(a: Allocator, args: cli.Args, env: ?*const std.process.Enviro
+ pub fn enforce(a: Allocator, args: cli.Args, env: ?*const std.process.Environ.Map) !?[]const u8 {
+     if (!args.confidential) return null;
+     if (try enforceWith(a, args, env, native_ops)) |why| return why;
++    if (args.encrypt_link) @import("sys").load_policy.allowVerbs();
+     @import("sys").load_policy.confine();
+     @import("confidential_output.zig").confine();
+     return null;
+diff --git a/zig/src/server/confidential_libraries_test.zig b/zig/src/server/confidential_libraries_test.zig
+index cd4bce98..43241ecf 100644
+--- a/zig/src/server/confidential_libraries_test.zig
++++ b/zig/src/server/confidential_libraries_test.zig
+@@ -130,3 +130,13 @@ test "confidential: a symlink inside the engine's folder is judged by its target
+     try tmp.dir.symLink(t.io, sub, "engine/lib/door", .{ .is_directory = true });
+     try t.expect(!policy.allowedIn(&here, try at.path(&buf, folder, "door/../libtfgrammar.so")));
+ }
++
++test "confidential libraries: --encrypt-link adds the verbs library's name on Linux, and nothing else" {
++    policy.release();
++    defer policy.release();
++    try t.expect(!policy.allowedIn(&.{}, "libibverbs.so.1"));
++    policy.allowVerbs();
++    try t.expectEqual(@import("builtin").os.tag == .linux, policy.allowedIn(&.{}, "libibverbs.so.1"));
++    try t.expect(!policy.allowedIn(&.{}, "libmlx5.so.1"));
++    try t.expect(!policy.allowedIn(&.{}, "/tmp/libibverbs.so.1"));
++}
+diff --git a/zig/src/server/confidential_test.zig b/zig/src/server/confidential_test.zig
+index 5dde2c12..8a807b37 100644
+--- a/zig/src/server/confidential_test.zig
++++ b/zig/src/server/confidential_test.zig
+@@ -567,3 +567,24 @@ test "confidential: the engine is told, so DeepSeek opens one rank when neither
+     // the control: without the flag the engine keeps its own default
+     try t.expect(!(try cli.request(a, "d", "deepseek_v41", try parse(a, &.{"m"}))).confidential);
+ }
++
++test "confidential: --tp 2 is admitted only with --encrypt-link and a rank secret" {
++    const ok: cli.Args = .{ .confidential = true, .tp = 2, .tp_given = true, .encrypt_link = true, .rank_secret = true };
++    try std.testing.expectEqual(@as(?[]const u8, null), confidential.kept(ok));
++    var args = ok;
++    args.encrypt_link = false;
++    try std.testing.expectEqualStrings("--tp", confidential.kept(args).?);
++    args = ok;
++    args.rank_secret = false;
++    try std.testing.expectEqualStrings("--tp", confidential.kept(args).?);
++    args = ok;
++    args.tp = 3;
++    try std.testing.expectEqualStrings("--tp", confidential.kept(args).?);
++    // every other refusal stays
++    args = ok;
++    args.record = "/tmp/x";
++    try std.testing.expectEqualStrings("--record", confidential.kept(args).?);
++    args = ok;
++    args.speed_up = "/tmp/link.json";
++    try std.testing.expectEqualStrings("--speed-up", confidential.kept(args).?);
++}
+diff --git a/zig/src/server/engines.zig b/zig/src/server/engines.zig
+index 00c8a48c..661f6983 100644
+--- a/zig/src/server/engines.zig
++++ b/zig/src/server/engines.zig
+@@ -67,8 +67,18 @@ pub fn servesFamily(model_type: []const u8) bool {
+     return false;
+ }
+ 
++/// --encrypt-link is refused by a backend that does not seal its ranks' traffic: it would send it in cleartext.
++pub fn linkRefusal(args: cli.Args) ?[]const u8 {
++    const seals = @hasDecl(native, "encrypts_link");
++    return if (args.encrypt_link and !seals) "--encrypt-link: this engine does not seal its ranks' traffic (DeepSeek-V4.1 on CUDA does)" else null;
++}
++
+ /// The engine for the checkpoint in ``dir``, or null with ``problem`` set.
+ pub fn open(a: Allocator, gpa: Allocator, io: std.Io, dir: []const u8, model_type: []const u8, args: cli.Args, problem: *[]const u8) !?Opened {
++    if (linkRefusal(args)) |why| {
++        problem.* = why;
++        return null;
++    }
+     if (try environment(a, args)) |why| {
+         problem.* = why;
+         return null;
+@@ -114,6 +124,10 @@ pub fn open(a: Allocator, gpa: Allocator, io: std.Io, dir: []const u8, model_typ
+ 
+ /// A tensor-parallel rank above 0 runs rank 0's steps until it stops; false with ``problem`` set when it cannot.
+ pub fn follow(a: Allocator, gpa: Allocator, io: std.Io, dir: []const u8, model_type: []const u8, args: cli.Args, problem: *[]const u8) !bool {
++    if (linkRefusal(args)) |why| {
++        problem.* = why;
++        return false;
++    }
+     if (try environment(a, args)) |why| {
+         problem.* = why;
+         return false;
+@@ -178,3 +192,8 @@ fn listGpus(a: Allocator) ?[]const Gpu {
+     for (out, listed) |*g, l| g.* = .{ .vendor = .nvidia, .name = l.name, .sm = l.sm, .memory = if (l.integrated) 0 else l.memory, .unified = l.integrated, .source = .driver };
+     return out;
+ }
++
++test "engines: --encrypt-link is refused by a backend that does not seal its ranks' traffic" {
++    try std.testing.expectEqual(@as(?[]const u8, null), linkRefusal(.{}));
++    if (!@hasDecl(native, "encrypts_link")) try std.testing.expect(linkRefusal(.{ .encrypt_link = true }) != null);
++}

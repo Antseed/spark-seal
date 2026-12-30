@@ -1,0 +1,6 @@
+ref/good-boot.json
+ref-second/
+shortcuts.txt
+__pycache__/
+*.cer
+!ref/root.cer

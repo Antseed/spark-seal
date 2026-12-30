@@ -1,0 +1,8 @@
+#!/bin/sh
+# Puts the sealed service inside the initrd, which the boot loader measures into the TPM (PCR 9).
+case "$1" in prereqs) echo; exit 0 ;; esac
+. /usr/share/initramfs-tools/hook-functions
+mkdir -p "$DESTDIR/sealed"
+for f in server.py seal.sh guard shortcuts.txt; do cp -p /usr/local/lib/sealed/$f "$DESTDIR/sealed/"; done
+[ -e /etc/sealed-enforce ] && : > "$DESTDIR/sealed/enforce"
+exit 0

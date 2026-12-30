@@ -1,0 +1,49 @@
+#!/bin/sh
+# Early boot: start the sealed service in a way nothing on the system disk can switch off.
+case "$1" in prereqs) echo; exit 0 ;; esac
+grep -qw sealed.off /proc/cmdline && exit 0   # escape hatch; changes the boot record, so checks refuse
+
+mkdir -p /run/sealed-code
+mount -t tmpfs -o nosuid,nodev,mode=755 sealed /run/sealed-code
+cp /sealed/* /run/sealed-code/
+
+dir=/run/systemd/system.control          # outranks anything in /etc/systemd/system
+# Only an enforcing boot makes the machine depend on the service.
+link=sysinit.target.wants
+[ -e /run/sealed-code/enforce ] && link=sysinit.target.requires
+mkdir -p $dir/$link
+# The system disk is still read-only here, so cover the higher-ranked folder with an empty one.
+control="${rootmnt}/etc/systemd/system.control"
+[ -L "$control" ] && reboot -f
+[ -d "$control" ] && mount -t tmpfs -o ro,nosuid,nodev,mode=755 sealed-control "$control"
+action=""
+[ -e /run/sealed-code/enforce ] && action="FailureAction=reboot-force"
+cat > $dir/sealed.service <<UNIT
+[Unit]
+Description=Sealed two-machine inference (from the initrd)
+DefaultDependencies=no
+After=local-fs.target systemd-tmpfiles-setup.service systemd-modules-load.service systemd-sysctl.service dev-tpmrm0.device
+Wants=dev-tpmrm0.device
+Before=sysinit.target shutdown.target
+Conflicts=shutdown.target
+$action
+
+[Service]
+Type=notify
+ExecStartPre=/bin/sh /run/sealed-code/seal.sh
+ExecStart=/run/sealed-code/guard /usr/bin/python3 -I -B /run/sealed-code/server.py
+LimitMEMLOCK=infinity
+LimitCORE=0
+LimitSTACK=67108864
+# An engine killed for memory must not count as the service failing, which would reboot the machine.
+OOMPolicy=continue
+RuntimeDirectory=sealed
+RuntimeDirectoryMode=0700
+TimeoutStartSec=90
+UNIT
+ln -s ../sealed.service $dir/$link/sealed.service
+
+# The system must boot the real init, or the unit above is never read.
+if [ -e /run/sealed-code/enforce ] && [ "$(chroot "${rootmnt}" readlink -f /sbin/init)" != /usr/lib/systemd/systemd ]; then
+    reboot -f
+fi

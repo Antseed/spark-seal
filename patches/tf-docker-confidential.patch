@@ -1,0 +1,76 @@
+diff --git a/Dockerfile b/Dockerfile
+index 55370d24b0..17a553143e 100644
+--- a/Dockerfile
++++ b/Dockerfile
+@@ -30,16 +30,26 @@ RUN set -eu; \
+     tar --no-same-owner --no-same-permissions -xzf "$a" -C /opt/tensorfold --strip-components=1; \
+     cd /opt/tensorfold && sha256sum --quiet -c SHA256SUMS
+ 
+-FROM nvidia/cuda:13.0.2-base-ubuntu24.04@sha256:2ab6381d970b211fb93853796dc6707eb8a72575a375c422b17cf4d8b2641701
++FROM nvidia/cuda:13.0.2-base-ubuntu24.04@sha256:2ab6381d970b211fb93853796dc6707eb8a72575a375c422b17cf4d8b2641701 AS runtime
+ RUN DEBIAN_FRONTEND=noninteractive apt-get -o Acquire::Retries=3 update \
+     && DEBIAN_FRONTEND=noninteractive apt-get -o Acquire::Retries=3 install -y --no-install-recommends \
+       ca-certificates libcublas-13-0=13.0.2.14-1 libnccl2=2.30.7-1+cuda13.3 \
+     && apt-get clean \
+     && rm -rf /var/lib/apt/lists/* \
+-    && install -d -o ubuntu -g ubuntu /huggingface
++    && install -d -o ubuntu -g ubuntu /huggingface \
++    && printf '%s\n' /usr/local/nvidia/lib /usr/local/nvidia/lib64 > /etc/ld.so.conf.d/zz-nvidia-driver.conf \
++    && ldconfig
++
++# The base image sets LD_LIBRARY_PATH, which --confidential refuses and no later ENV can remove. Its files are copied
++# into an empty image instead, its other settings restated; the loader finds the same folders through ld.so.conf.
++FROM scratch
++COPY --from=runtime / /
+ COPY --from=fetch /opt/tensorfold /opt/tensorfold
+-ENV PATH=/opt/tensorfold/bin:$PATH \
++ENV PATH=/opt/tensorfold/bin:/usr/local/nvidia/bin:/usr/local/cuda/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin \
+     HF_HOME=/huggingface \
++    CUDA_VERSION=13.0.2 \
++    NVIDIA_REQUIRE_CUDA="cuda>=13.0" \
++    NVIDIA_VISIBLE_DEVICES=all \
+     NVIDIA_DRIVER_CAPABILITIES=compute,utility
+ USER ubuntu
+ EXPOSE 8080
+diff --git a/docs/evaluating.md b/docs/evaluating.md
+index cf4fe08409..bc72f8373b 100644
+--- a/docs/evaluating.md
++++ b/docs/evaluating.md
+@@ -68,6 +68,11 @@ archive from the build platform. Both the fetch and final CUDA/Ubuntu 24.04 stag
+ digest; cuBLAS and NCCL are pinned by package version for both architectures. NCCL is 2.30.7, the tested minimum for
+ tensor-parallel ranks; NVIDIA ships it for CUDA 13 only as a CUDA 13.3 build, which the R580 driver runs under CUDA
+ minor-version compatibility.
++The image sets no `LD_LIBRARY_PATH`, so `serve --confidential` can start in it; the final stage is the runtime
++stage's files in an empty image, because the CUDA base sets that variable and a later `ENV` cannot remove it. A
++confidential server also locks its memory: add `--ulimit memlock=-1:-1`. Setting `LD_LIBRARY_PATH` with `-e` is still
++refused.
++
+ To serve, the host still needs NVIDIA driver R580 or newer and the NVIDIA Container Toolkit, which supplies
+ `libcuda.so.1` to the container. Do not install the host driver in the image. Listen on all addresses inside the
+ container, publish on host loopback, and mount a `0600` (non-symlink) API key file owned by the container user:
+diff --git a/tools/test_ci_container_docs.py b/tools/test_ci_container_docs.py
+index 2ae9c535c7..30023744c5 100644
+--- a/tools/test_ci_container_docs.py
++++ b/tools/test_ci_container_docs.py
+@@ -47,7 +47,7 @@ class ContainerDocsSecurityTests(unittest.TestCase):
+             found += 1
+             tokens = [tok for tok in parts[1:] if not tok.startswith("--")]
+             image = tokens[0]
+-            if image not in stages:
++            if image not in stages and image != "scratch":  # reserved: the empty image, nothing to pull
+                 self.assertRegex(image, digest_re, f"Dockerfile:{line_no} unpinned FROM {image}")
+             if len(tokens) >= 3 and tokens[1].upper() == "AS":
+                 stages.add(tokens[2])
+diff --git a/tools/test_ci_workflow_conditions.py b/tools/test_ci_workflow_conditions.py
+index 00777257a9..6a2a96f0bc 100644
+--- a/tools/test_ci_workflow_conditions.py
++++ b/tools/test_ci_workflow_conditions.py
+@@ -154,7 +154,7 @@ class WorkflowConditionTests(unittest.TestCase):
+             found += 1
+             tokens = [tok for tok in parts[1:] if not tok.startswith("--")]
+             image = tokens[0]
+-            if image not in stages:
++            if image not in stages and image != "scratch":  # reserved: the empty image, nothing to pull
+                 self.assertRegex(image, digest_re, f"Dockerfile:{line_no} unpinned FROM {image}")
+             if len(tokens) >= 3 and tokens[1].upper() == "AS":
+                 stages.add(tokens[2])

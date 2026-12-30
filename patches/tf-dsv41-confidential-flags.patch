@@ -1,0 +1,177 @@
+diff --git a/docs/api.md b/docs/api.md
+index dc9655ed3d..1f1f51287d 100644
+--- a/docs/api.md
++++ b/docs/api.md
+@@ -2172,7 +2172,7 @@ A known snapshot is `{"schema": 1, "state": "known", "witness", "content", "inst
+ | `components.engine` | The engine's own digest of what it binds for that path |
+ | `components.binary` | The running executable's SHA-256, read from the file the server opened before loading the model (`/proc/self/exe` on Linux, the executable's path elsewhere) |
+ | `components.text` | The checkpoint's tokenizer, template, special-token and EOS files (or their absence) and `--chat-template`'s file, whose stamps the server took before loading them |
+-| `components.preparation` | The serve defaults a request starts from: sampling, `--instruct-sampling`, max tokens, thinking, loop guard, seed salt, drafts, the loaded template and EOS ids, and each of `--dsv41-assets`, `--dsv41-engram-dir` and `--experimental` given |
++| `components.preparation` | The serve defaults a request starts from: sampling, `--instruct-sampling`, max tokens, thinking, loop guard, seed salt, drafts, the loaded template and EOS ids, and each of `--dsv41-assets`, `--dsv41-engram-dir`, `--experimental`, `--dsv41-sampling` and `--dsv41-float-linear` given |
+ | `components.environment` | Every `TF_*` and `TENSORFOLD_*` variable the process started with, except names ending in `_API_KEY`, `_SECRET`, `_PASSWORD`, `_TOKEN`, `_SIGNING_KEY`, `_SECRET_FILE` or `_KEY_FILE` (such as `TENSORFOLD_API_KEY`, `TENSORFOLD_TOOL_ID_KEY_FILE`, `TF_RUNTIME_SIGNING_KEY` and `TF_STAGE_SECRET_FILE`); other names, such as `TF_SLIDE_POCKET_KEY`, are hashed |
+ 
+ Under `serve --confidential` a known or unknown snapshot also carries `"confidential": true` when the
+diff --git a/docs/run-guide.md b/docs/run-guide.md
+index 01e40286b6..e4dd7d883b 100644
+--- a/docs/run-guide.md
++++ b/docs/run-guide.md
+@@ -133,6 +133,7 @@ The GLP flags are left out where the build cannot serve them (everything but Met
+ | `--confidential` | Start only when nothing keeps request content on disk, sends it to another process or fetches a URL a request names: `--record`, `--learn` and the flags that imply it (`--prompt-cache-disk` among them), `--recall`, `--slide`, `--spill-gib`, `--compact-memory`, `--fsr-route-trace`, `--cortheon`, `--tp` above 1, `--speed-up`, `--vision-urls`, `--vision-pdf`, `--manage-voices`, `--vision` itself (image, video and PDF input, whose codecs are found outside the engine's folder), `--workspace`, `--workspace-state`, `--media-jobs-dir`, `--session-dir`, `--prefill-from`, `--mcdma-link` and `--mcdma-produce` are refused, and so is any `TENSORFOLD_*`, `TF_*`, `FZ_*`, `GLM_*`, `GEMMA_*`, `MCDMA_*` or `XPU_*` variable (`TENSORFOLD_REQUEST_LOG` and `TENSORFOLD_REQUEST_JOURNAL` among them), `DYLD_*`, `LD_*` or `GLIBC_TUNABLES`, and the GPU drivers' dump, injection and capture variables (`CUDA_ENABLE_*`, `CUDA_COREDUMP_*`, `CUDA_INJECTION*`, `NVTX_INJECTION*`, `MTL_CAPTURE*`, `METAL_CAPTURE*`, `MTL_DEBUG_LAYER`, `METAL_DEVICE_WRAPPER_TYPE`, `MTL_SHADER_VALIDATION`) and the web-search credential `BRAVE_SEARCH_API_KEY` in the environment (named, never their values). Every serving entry point checks this first, before it reads another setting or a key file, so no diagnostic shows a value. The platform loader consumes `LD_PRELOAD`, `LD_AUDIT` and `DYLD_INSERT_LIBRARIES` before `main`; refusing them stops the server from serving in that environment, but does not prevent or undo their injection. A launcher must scrub them before `exec` for that boundary. The process also turns its core dumps off, soft and hard limits, and stops same-user debugger reads: not dumpable on Linux, `PT_DENY_ATTACH` on macOS. Once it starts, no error or log line carries request text: every HTTP error body (status 400 and up), and every stream or WebSocket error event, has a fixed message, its `type` and `code` only when they are fixed words clients key on (`context_length_exceeded`, the retry codes and the like), and a `request_id` (the reply id, or `req-N`). A log line keeps its fixed words, numbers, enums and server-made ids, and writes `-` for any other text; the access line becomes `<request id> <status> <type> <code>`, and a refusal's `refused` line is left out. On Linux, an existing tracer (`TracerPid` nonzero), or missing, duplicate, malformed, overflowing or unreadable tracer state, refuses startup. On Linux, confidential serving requires `mlockall(MCL_CURRENT \| MCL_FUTURE)` over the whole process, covering current and future pages; there is no unlocked fallback. Provision both soft and hard `RLIMIT_MEMLOCK` before launch for model weights, tokenizer, libraries, thread stacks, requests and responses, and later growth, not just the 32 MiB request-body and 1 MiB retained-arena caps. A shell launcher can use `ulimit -l KIB`; Docker or Podman can use `--ulimit memlock=BYTES:BYTES`; a systemd service can set `LimitMEMLOCK=BYTES` under `[Service]`. If the limit is too low, startup refuses with `--confidential could not lock process memory against swap: raise RLIMIT_MEMLOCK (ulimit -l) before restart`. Startup success does not reserve unlimited future mappings: a later mapping or connection-thread stack can still fail when the limit is exhausted. On macOS, which has no `mlockall`, swap protection comes from the system's encrypted swap instead of locked memory: after `PT_DENY_ATTACH`, startup reads `vm.swapusage` and refuses with `--confidential needs encrypted swap on macOS; vm.swapusage reports it off or unreadable` unless the kernel reports swap encrypted. Once it starts, every library it opens comes from the engine's folder (the executable's, and `../lib` beside it), from `/usr/lib` and `/System/Library` on macOS, or by one of the CUDA runtime names on Linux (`libcuda.so.1`, `libnvidia-ml.so.1`, `libnccl.so.2`, `libcublas.so.13`, `libcublasLt.so.13` and their unversioned names, and `libc.so.6`); any other load through the shared loader is refused, so HIP's libraries and Level Zero's loader (XPU) do not load in this mode. macOS and Linux. Responses keep nothing: every create, over HTTP or a WebSocket, must send `"store": false` itself, and any `previous_response_id` other than null is refused; an omitted, true or non-boolean `store` and a parent both get 403 with code `confidential`, and a WebSocket caches no turn. |
+ | `--confidential-keep-seconds N` | Only with `--confidential`: the most a request's `keep_seconds` may ask. A request that sends `keep_seconds` opts in to memory-only kept prompt states — they live only in RAM, are salted per API key (a request's own `cache_salt` still counts within its key), carry a deadline stamped when they are kept, and are wiped on every drop; an ask past `N`, or when the bound is 0, is refused with HTTP 400. A request without `keep_seconds` keeps and resumes nothing, exactly as `--confidential` alone. macOS and Linux. |
+ | `--dsv41-assets DIR`, `--dsv41-engram-dir DIR`, `--experimental deepseek` | DeepSeek-V4.1's start-up inputs as flags: they set `TF_DSV41_ASSETS`, `TF_DSV41_ENGRAM_DIR` and `TF_EXPERIMENTAL` for the engine (the flag wins over the variable), so `--confidential`, which refuses every `TF_*` variable, can start it. The execution witness's `components.preparation` binds each one given. On CUDA, `--tp`, `--rank`, `--master`, `--master-port` and `--rank-secret` name the ranks; `--confidential` still refuses `--tp` above 1. |
++| `--dsv41-sampling`, `--dsv41-float-linear` | DeepSeek-V4.1: they set `TF_DSV41_SAMPLING=1` (CUDA serves `temperature` above 0; without it such a request fails) and `TF_DSV41_FLOAT_LINEAR=1` (load a pack that keeps whole projections as float matrices, as the 1214 EXL3 2.9 bpw pack does). Pass them on every rank. The execution witness binds each one given. |
+ | `--myelin` | Metal, Qwen3.8-27B or a Day-0 model: tune kernel schedules while idle, keeping only variants whose output bytes equal the served kernels'; requires a build with optional `ashhart/tf-myelin` (`-Dmyelin=true`). Muse Glimmer 1.5 attaches through the package's Muse Glimmer bridge when it has one, and otherwise refuses `--myelin` at start-up instead of serving without it. Off by default. |
+ | `--myelin-cache-dir DIR`, `--myelin-no-cache` | Where `--myelin` keeps its chosen schedules, or keep none; neither turns Myelin on. |
+ | `--myelin-day0` | Metal: serve a plain BF16 GQA checkpoint that no engine claims when built with optional `ashhart/tf-myelin` (`-Dmyelin=true`); without it such a model is refused as before. |
+diff --git a/zig/src/server/cli_args.zig b/zig/src/server/cli_args.zig
+index 3e770f95f5..e60f130b91 100644
+--- a/zig/src/server/cli_args.zig
++++ b/zig/src/server/cli_args.zig
+@@ -149,6 +149,8 @@ pub const Args = struct {
+     dsv41_assets: ?[]const u8 = null,
+     dsv41_engram_dir: ?[]const u8 = null,
+     experimental: ?[]const u8 = null,
++    dsv41_sampling: ?[]const u8 = null,
++    dsv41_float_linear: ?[]const u8 = null,
+     execution_witness: bool = false, // a read-scoped snapshot of the engine, binary, text and settings that serve
+     confidential: bool = false, // refuse every setting that keeps or exposes request content (confidential.zig)
+     confidential_keep_seconds: i64 = 0, // with --confidential: the most a request's keep_seconds may ask
+diff --git a/zig/src/server/cli_dsv41.zig b/zig/src/server/cli_dsv41.zig
+index f18dd16c66..c3a728260b 100644
+--- a/zig/src/server/cli_dsv41.zig
++++ b/zig/src/server/cli_dsv41.zig
+@@ -13,10 +13,12 @@ pub const flags = [_]cli.Flag{
+     .{ .name = "--dsv41-assets", .path = true, .native = true },
+     .{ .name = "--dsv41-engram-dir", .path = true, .native = true },
+     .{ .name = "--experimental", .choices = &.{"deepseek"}, .native = true },
++    .{ .name = "--dsv41-sampling", .kind = .store_true, .native = true },
++    .{ .name = "--dsv41-float-linear", .kind = .store_true, .native = true },
+ };
+ 
+ /// The setting each flag stands for, in `flags` order.
+-pub const settings = [_][:0]const u8{ "TF_DSV41_ASSETS", "TF_DSV41_ENGRAM_DIR", "TF_EXPERIMENTAL" };
++pub const settings = [_][:0]const u8{ "TF_DSV41_ASSETS", "TF_DSV41_ENGRAM_DIR", "TF_EXPERIMENTAL", "TF_DSV41_SAMPLING", "TF_DSV41_FLOAT_LINEAR" };
+ 
+ /// The flags' values on `out`, each also set as its setting (the flag wins, as --rank-secret's); false for others.
+ pub fn flag(a: Allocator, out: *Args, name: []const u8, v: []const u8, u: *Usage) error{ Usage, OutOfMemory }!bool {
+@@ -24,12 +26,14 @@ pub fn flag(a: Allocator, out: *Args, name: []const u8, v: []const u8, u: *Usage
+         if (std.mem.eql(u8, f.name, name)) break k;
+     } else return false;
+     if (flags[i].path and (v.len == 0 or !printable(v))) return fail(u, a, "argument {s}: a directory path without control characters: '{s}'", .{ name, v });
+-    const value = try a.dupeSentinel(u8, v, 0);
++    const value = try a.dupeSentinel(u8, if (flags[i].kind == .store_true) "1" else v, 0); // a switch turns its setting on
+     if (sys.env.setenv(settings[i], value, 1) != 0) return fail(u, a, "argument {s}: the environment could not be set", .{name});
+     switch (i) {
+         0 => out.dsv41_assets = value,
+         1 => out.dsv41_engram_dir = value,
+-        else => out.experimental = value,
++        2 => out.experimental = value,
++        3 => out.dsv41_sampling = value,
++        else => out.dsv41_float_linear = value,
+     }
+     return true;
+ }
+@@ -61,3 +65,19 @@ test "confidential: DeepSeek's start-up flags each set their setting, the last v
+     try std.testing.expectError(error.Usage, flag(arena.allocator(), &out, "--dsv41-assets", "", &u));
+     try std.testing.expect(std.mem.indexOf(u8, u.message, "without control characters") != null);
+ }
++
++test "confidential: DeepSeek's sampling and float-projection switches set their settings on" {
++    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
++    defer arena.deinit();
++    var out: Args = .{};
++    var u: Usage = .{};
++    for ([_][:0]const u8{ "TF_DSV41_SAMPLING", "TF_DSV41_FLOAT_LINEAR" }, [_][]const u8{ "--dsv41-sampling", "--dsv41-float-linear" }) |name, switch_flag| {
++        const saved = if (sys.getenv(name)) |v| try arena.allocator().dupeSentinel(u8, v, 0) else null;
++        defer _ = if (saved) |v| sys.env.setenv(name, v, 1) else sys.env.unsetenv(name);
++        _ = sys.env.unsetenv(name);
++        try std.testing.expect(try flag(arena.allocator(), &out, switch_flag, "", &u));
++        try std.testing.expectEqualStrings("1", sys.getenv(name).?);
++    }
++    try std.testing.expectEqualStrings("1", out.dsv41_sampling.?);
++    try std.testing.expectEqualStrings("1", out.dsv41_float_linear.?);
++}
+diff --git a/zig/src/server/confidential_test.zig b/zig/src/server/confidential_test.zig
+index a054151e89..7b2500b9ea 100644
+--- a/zig/src/server/confidential_test.zig
++++ b/zig/src/server/confidential_test.zig
+@@ -518,13 +518,15 @@ test "confidential: DeepSeek's start-up inputs given as flags start with no TF_*
+     defer arena.deinit();
+     const a = arena.allocator();
+     const sys = @import("sys");
+-    const names = [_][:0]const u8{ "TF_DSV41_ASSETS", "TF_DSV41_ENGRAM_DIR", "TF_EXPERIMENTAL" };
++    const names = [_][:0]const u8{ "TF_DSV41_ASSETS", "TF_DSV41_ENGRAM_DIR", "TF_EXPERIMENTAL", "TF_DSV41_SAMPLING", "TF_DSV41_FLOAT_LINEAR" };
+     var saved: [names.len]?[:0]u8 = undefined;
+     for (names, &saved) |name, *s| s.* = if (sys.getenv(name)) |v| try a.dupeSentinel(u8, v, 0) else null;
+     defer for (names, saved) |name, s| {
+         _ = if (s) |v| sys.env.setenv(name, v, 1) else sys.env.unsetenv(name);
+     };
+-    const on = try parse(a, &.{ "m", "--confidential", "--dsv41-assets", "/srv/assets", "--dsv41-engram-dir", "/srv/engram", "--experimental", "deepseek", "--prompt-cache-gib", "0" });
++    const on = try parse(a, &.{ "m", "--confidential", "--dsv41-assets", "/srv/assets", "--dsv41-engram-dir", "/srv/engram", "--experimental", "deepseek", "--dsv41-sampling", "--dsv41-float-linear", "--prompt-cache-gib", "0" });
++    try t.expectEqualStrings("1", sys.getenv("TF_DSV41_SAMPLING").?);
++    try t.expectEqualStrings("1", sys.getenv("TF_DSV41_FLOAT_LINEAR").?);
+     try t.expectEqualStrings("/srv/assets", on.dsv41_assets.?);
+     try t.expectEqualStrings("deepseek", sys.getenv("TF_EXPERIMENTAL").?);
+     // the start-up environment is what --confidential reads: the flags' settings are not in it
+diff --git a/zig/src/server/serve.zig b/zig/src/server/serve.zig
+index b183978019..5274708aa3 100644
+--- a/zig/src/server/serve.zig
++++ b/zig/src/server/serve.zig
+@@ -254,6 +254,8 @@ pub fn run(gpa: Allocator, io: std.Io, args: cli.Args, s: Setup) u8 {
+         .dsv41_assets = args.dsv41_assets,
+         .dsv41_engram_dir = args.dsv41_engram_dir,
+         .experimental = args.experimental,
++        .dsv41_sampling = args.dsv41_sampling,
++        .dsv41_float_linear = args.dsv41_float_linear,
+         .handover = args.handover,
+         .identity = s.identity,
+         .environ = s.environ,
+diff --git a/zig/src/server/server_config.zig b/zig/src/server/server_config.zig
+index 4db6ad2b4b..71fb87293c 100644
+--- a/zig/src/server/server_config.zig
++++ b/zig/src/server/server_config.zig
+@@ -103,10 +103,12 @@ pub const Config = struct {
+     confidential: bool = false, // --confidential: Responses are stateless, nothing kept for a later read
+     /// --confidential-keep-seconds: the most a request's ``keep_seconds`` may ask (0: the field is refused).
+     confidential_keep_seconds: u32 = 0,
+-    /// --dsv41-assets, --dsv41-engram-dir and --experimental (cli_dsv41.zig): the engine's start-up inputs as flags
++    /// The --dsv41-* and --experimental flags (cli_dsv41.zig): the engine's start-up inputs
+     dsv41_assets: ?[]const u8 = null,
+     dsv41_engram_dir: ?[]const u8 = null,
+     experimental: ?[]const u8 = null,
++    dsv41_sampling: ?[]const u8 = null,
++    dsv41_float_linear: ?[]const u8 = null,
+     timeouts: http_conn.Timeouts = .{},
+     max_connections: u32 = @import("http_admission.zig").default_limit,
+     /// --max-connections-per-address, --trusted-proxy: one address's share from three quarters full.
+diff --git a/zig/src/server/witness_parts.zig b/zig/src/server/witness_parts.zig
+index d6ea67c46b..54f146c8b0 100644
+--- a/zig/src/server/witness_parts.zig
++++ b/zig/src/server/witness_parts.zig
+@@ -157,7 +157,7 @@ pub fn preparation(a: Allocator, config: Config, text: model_text.Text) ![32]u8
+     }
+     if (config.clamp_max_tokens) field(&h, "clamp_max_tokens"); // only when on, so every digest without it stays the same
+     // start-up inputs named by flag, each only when given; the environment part never sees them (#10687)
+-    const named = [_]struct { []const u8, ?[]const u8 }{ .{ "--dsv41-assets", config.dsv41_assets }, .{ "--dsv41-engram-dir", config.dsv41_engram_dir }, .{ "--experimental", config.experimental } };
++    const named = [_]struct { []const u8, ?[]const u8 }{ .{ "--dsv41-assets", config.dsv41_assets }, .{ "--dsv41-engram-dir", config.dsv41_engram_dir }, .{ "--experimental", config.experimental }, .{ "--dsv41-sampling", config.dsv41_sampling }, .{ "--dsv41-float-linear", config.dsv41_float_linear } };
+     for (named) |n| if (n[1]) |v| {
+         field(&h, n[0]);
+         field(&h, v);
+diff --git a/zig/src/server/witness_test.zig b/zig/src/server/witness_test.zig
+index cae451456f..5539732eec 100644
+--- a/zig/src/server/witness_test.zig
++++ b/zig/src/server/witness_test.zig
+@@ -189,6 +189,13 @@ test "execution witness: preparation follows the serving defaults, environment t
+     var opted = base;
+     opted.experimental = "deepseek";
+     try t.expect(!std.mem.eql(u8, &first, &try parts.preparation(a, opted, text)));
++    var sampling = base;
++    sampling.dsv41_sampling = "1";
++    var float_linear = base;
++    float_linear.dsv41_float_linear = "1";
++    const with_sampling = try parts.preparation(a, sampling, text);
++    try t.expect(!std.mem.eql(u8, &first, &with_sampling));
++    try t.expect(!std.mem.eql(u8, &with_sampling, &try parts.preparation(a, float_linear, text)));
+     var env: std.process.Environ.Map = .init(a);
+     try env.put("PATH", "/bin");
+     try env.put("TF_QWEN_KV_PAGES", "1");
