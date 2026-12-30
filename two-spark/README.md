@@ -97,6 +97,7 @@ delete `/etc/initramfs-tools/hooks/sealed` and `/etc/initramfs-tools/scripts/ini
 
 - No outside review.
 - A boot script that only sometimes runs can make the check refuse; look at what it is, then record again.
+- Tested as root against each machine's own engine: reading memory, shared memory maps, a debugger, the GPU debugger, performance sampling, and disabling the service and rebooting. All blocked or had no effect; the pair re-paired and verified after the reboot. Still no outside review, and GPU driver routes beyond the debugger (UVM tools and similar) were not probed on this two-machine setup.
 - Code loaded during a request is only seen at the next check.
 - `/var` and `/run` data is not checked, including the calibration cache in `/run/sealed/calib`.
 - NCCL still opens its own sockets between the machines. GPU driver routes and physical attacks on
