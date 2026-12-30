@@ -1,6 +1,10 @@
-# Sealed inference on two DGX Sparks (prototype, not yet run on hardware)
+# Sealed inference on two DGX Sparks (experimental prototype)
 
 DeepSeek-V4.1-Flash split over two Sparks. The head serves buyers; the second runs the follower rank.
+
+**Status (2026-12-30):** ran on two DGX Sparks with both enforcing: they paired on their own after a reboot and a
+client verified them and got answers. It has had no outside review and has not been attacked the way the
+one-machine version was. The published copy differs slightly from what ran and has not been re-run.
 The rank secret exists only in memory: the head makes it after checking the second machine's TPM
 evidence, sends it encrypted to a key recorded at that boot, and each service hands it to its engine
 on a socket (`TF_RANK_SECRET_FILE=fd:N`), which no other process can open.
@@ -45,7 +49,7 @@ On both Sparks:
 - Model, Engram shards, assets and a **complete** prepared folder at the paths in `engine-*.json`
   (never written: `TF_DSV41_PREPARED_WRITE=0`).
 - Check HCA and interface names in `engine-*.json`, and `peer` in `engine-head.json`.
-- `shortcuts.txt` was recorded on one machine. Check the second's copy against its own links.
+- `shortcuts.txt`, identical on both machines: see "Files you create yourself".
 - **A way back in (below), tried on both machines.**
 
 ## Bring-up, in order
@@ -59,7 +63,7 @@ sudo touch /etc/sealed-enforce && sudo update-initramfs -u && sudo update-grub &
 1. **S:** `./install.sh second && sudo reboot` (not enforcing). `systemctl is-active sealed` must say
    `active`; if not, `journalctl -u sealed` and fix before going on.
 2. **S:** enforce. Check `active` again.
-3. **L:** `mkdir ref-second && cp ref/leaf.cer ref/root.cer ref-second/`, then
+3. **L:** `mkdir -p ref-second && cp ref/root.cer ref-second/`, put the second's own `leaf.cer` there, then
    `python3 verify.py --ref ref-second enroll S`.
 4. **L → H:** copy this folder, with `ref-second/`.
 5. **H:** `./install.sh head && sudo reboot` (not enforcing), and reboot S. Check `active` on both.
@@ -91,8 +95,8 @@ delete `/etc/initramfs-tools/hooks/sealed` and `/etc/initramfs-tools/scripts/ini
 
 ## Limits
 
-- Starting from the initrd is proven on hardware for the one-machine demo only, and has had no outside
-  review. This two-machine version has not run.
+- No outside review.
+- A boot script that only sometimes runs can make the check refuse; look at what it is, then record again.
 - Code loaded during a request is only seen at the next check.
 - `/var` and `/run` data is not checked, including the calibration cache in `/run/sealed/calib`.
 - NCCL still opens its own sockets between the machines. GPU driver routes and physical attacks on

@@ -278,7 +278,7 @@ hf download nvidia/Qwen3.8-27B-NVFP4 --local-dir ~/models/hf/Qwen3.8-27B-NVFP4
 Clone this repository on the Spark and go to `one-spark/`. Set `MODEL` and `MODEL_NAME` at the top of `server.py` (`@HOME@` is replaced with your home folder), run `sudo ../list-shortcuts.py > shortcuts.txt`, then:
 
 ```bash
-bash ~/seal-one-spark/install.sh && sudo reboot          # first boot: the service starts but is not yet required
+./install.sh && sudo reboot          # first boot: the service starts but is not yet required
 systemctl is-active sealed                          # must say active before you go on
 sudo touch /etc/sealed-enforce && sudo update-initramfs -u && sudo update-grub && sudo reboot
 ```

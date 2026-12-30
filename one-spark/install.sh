@@ -1,5 +1,5 @@
 set -e
-cd ~/seal-demo
+cd "$(dirname "$0")"
 sudo install -d -m 755 /usr/local/lib/sealed
 [ -f shortcuts.txt ] || { echo "missing shortcuts.txt: see README (sudo ../list-shortcuts.py)" >&2; exit 1; }
 bash build-guard.sh
