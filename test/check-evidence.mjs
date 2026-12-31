@@ -15,6 +15,8 @@ const [host, port = '8898'] = address.split(':');
 const call = (request) => new Promise((done, fail) => {
   let text = '';
   const socket = connect(Number(port), host, () => socket.write(`${JSON.stringify(request)}\n`));
+  // Decoded across chunks: a path in the log may split a multibyte character.
+  socket.setEncoding('utf8');
   socket.on('data', (chunk) => { text += chunk; });
   socket.on('error', fail);
   socket.on('end', () => {

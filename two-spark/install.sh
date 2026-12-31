@@ -13,6 +13,12 @@ if [[ $role == head && ! -f ref-second/good-boot.json ]]; then
 fi
 [ -s ref/leaf.cer ] || { echo "missing ref/leaf.cer: this machine's TPM intermediate certificate (README.md)" >&2; exit 1; }
 [ -f shortcuts.txt ] || { echo "missing shortcuts.txt: see README (sudo ../list-shortcuts.py)" >&2; exit 1; }
+if [[ $role == head ]]; then
+    # The maker's root, and a record of the second machine that names its TPM chip: checked before anything changes.
+    [ -s ref/root.cer ] || { echo "missing ref/root.cer: the TPM maker's root certificate (README.md)" >&2; exit 1; }
+    python3 -B -c 'import sys; sys.path.insert(0, "."); import verify; sys.exit(0 if verify.load_refs("ref-second")["good"] else 1)' \
+        || { echo "ref-second/good-boot.json is not a record of the second machine: enroll it again (README.md)" >&2; exit 1; }
+fi
 bash build-guard.sh
 lib=/usr/local/lib/sealed
 sudo rm -f /etc/sealed-enforce    # new code gets one boot that cannot loop
@@ -35,6 +41,8 @@ sudo install -d -m 755 /etc/ima
 if [ -f /etc/ima/ima-policy ] && [ ! -e /etc/ima/ima-policy.before-sealed ] && ! cmp -s ima-policy /etc/ima/ima-policy; then
     sudo cp -p /etc/ima/ima-policy /etc/ima/ima-policy.before-sealed
 fi
+# No policy before this one: uninstall.sh may remove it. Anything else it leaves alone.
+[ -e /etc/ima/ima-policy ] || sudo touch /etc/ima/ima-policy.created-by-sealed
 sudo install -m 644 ima-policy /etc/ima/ima-policy
 # The service starts from the initrd, not from the system disk.
 sudo systemctl disable sealed.service 2>/dev/null || true

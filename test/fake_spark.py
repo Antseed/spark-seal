@@ -58,6 +58,9 @@ class Machine:
         self.server.SETTINGS.update(settings or {})
         self.server.tpm = self.tpm
 
+    def chip(self):
+        return sha(self.ek_cert.rstrip(b"\xff")).hex()
+
     def path(self, name):
         return os.path.join(self.dir, name)
 
@@ -146,18 +149,26 @@ class Engine(http.server.ThreadingHTTPServer):
     def __init__(self):
         super().__init__(("127.0.0.1", 0), EngineHandler)
         self.requests = []
+        self.broken, self.hold, self.dropped = False, None, threading.Event()
         threading.Thread(target=self.serve_forever, daemon=True).start()
 
 class EngineHandler(http.server.BaseHTTPRequestHandler):
     def do_POST(self):
         body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
         self.server.requests.append(body)
+        if self.server.hold is not None:  # never answers: notes when the service gives up on it
+            self.connection.settimeout(10)
+            if not self.connection.recv(1):
+                self.server.dropped.set()
+            return
         usage = {"prompt_tokens": 7, "completion_tokens": 2, "total_tokens": 9}
         if body["stream"]:
             chunks = [{"choices": [{"index": 0, "delta": {"content": "Hel"}}]},
                       {"choices": [{"index": 0, "delta": {"content": "lo"}, "finish_reason": "stop"}]},
                       {"choices": [], "usage": usage}]
-            data = "".join(f"data: {json.dumps(c)}\n\n" for c in chunks) + "data: [DONE]\n\n"
+            data = "".join(f"data: {json.dumps(c)}\n\n" for c in chunks)
+            if not self.server.broken:
+                data += "data: [DONE]\n\n"
             kind = "text/event-stream"
         else:
             said = "Ready." if body.get("reasoning_effort") == "none" else "Hello"  # a pool's join check wants "ready"
@@ -190,7 +201,7 @@ if __name__ == "__main__":
         f.write(maker.pem())
     refs = {"root": maker.root, "good": None}
     verify.PORT = listening.server_address[1]
-    _, pcrs, entries = verify.attest("127.0.0.1", refs)
-    verify.record(machine.dir, refs, pcrs, entries)
+    _, _, chip, pcrs, entries = verify.attest("127.0.0.1", refs)
+    verify.record(machine.dir, refs, chip, pcrs, entries)
     print(f"ready {machine.path('root.pem')} {machine.path('good-boot.json')}", flush=True)
     threading.Event().wait()

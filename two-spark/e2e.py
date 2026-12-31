@@ -1,7 +1,7 @@
-"""Antseed's colony-pool end-to-end encryption, envelope v3, as packages/node/src/colony-pool/worker-crypto.ts
-and docs/protocol/colony-pool.md define it. The service uses the worker side; verify.py and the tests use the
+"""Antseed's colony-pool end-to-end encryption, envelope v3, and its usage receipts, as
+packages/node/src/colony-pool/worker-crypto.ts, usage-receipt.ts and docs/protocol/colony-pool.md define them. The service uses the worker side; verify.py and the tests use the
 buyer side. test/vectors/ checks both against the TypeScript code."""
-import base64, codecs, json, os
+import base64, codecs, hashlib, json, os, re
 from cryptography.hazmat.primitives import hashes, serialization
 from cryptography.hazmat.primitives.asymmetric import ec
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
@@ -61,6 +61,35 @@ def response_key(base, salt):
         raise ValueError("response salt must be 16 bytes")
     return hkdf(base, salt, f"{INFO}|resp-key", 32)
 
+# ── usage receipts: what an answer used, signed by the key measured with the service key ──
+
+ZERO_CHANNEL = "0x" + "00" * 32
+
+def request_context(body):
+    """(payment channel, SHA-256 of the ciphertext) of a sealed request: what its receipt names."""
+    envelope = json.loads(body)["antseed_e2e"]
+    channel = envelope.get("channel")
+    if not isinstance(channel, str) or not re.fullmatch(r"0x[0-9a-fA-F]{64}", channel):
+        channel = ZERO_CHANNEL
+    return channel.lower(), hashlib.sha256(un(envelope["ct"])).hexdigest()
+
+def counts_of(usage):
+    """(input, cached input, output) of an OpenAI-style usage object, as Antseed bills it: cache hits are
+    part of the input."""
+    def count(value):
+        return int(value) if isinstance(value, (int, float)) and not isinstance(value, bool) and value > 0 else 0
+    details = usage.get("prompt_tokens_details")
+    cached = details.get("cached_tokens") if isinstance(details, dict) else None
+    if cached is None:
+        cached = usage.get("prompt_cache_hit_tokens", usage.get("cache_read_input_tokens"))
+    total = count(usage.get("prompt_tokens"))
+    return total, min(count(cached), total), count(usage.get("completion_tokens"))
+
+def receipt_message(worker, channel, request, answer, status, counts):
+    return "\n".join(["antseed-usage-receipt/v1", "worker:" + worker.lower(), "channel:" + channel.lower(),
+                      "request:" + request, "answer:" + answer, f"status:{status}",
+                      f"input:{counts[0]}", f"cached-input:{counts[1]}", f"output:{counts[2]}"])
+
 # ── worker side ──
 
 def open_request(body, worker, key):
@@ -103,19 +132,49 @@ def usage_of(data):
     return usage if isinstance(usage, dict) else None
 
 class ResponseSealer:
-    """Seals one answer for the buyer under its own key, naming `worker` so the buyer picks that key."""
-    def __init__(self, base, worker, salt=None):
+    """Seals one answer for the buyer under its own key, naming `worker` so the buyer picks that key.
+    With `receipt` (the signing key, the channel and the request digest) it signs what the answer used."""
+    def __init__(self, base, worker, salt=None, receipt=None):
         salt = salt or os.urandom(16)
         self.key, self.salt, self.worker = response_key(base, salt), b64(salt), worker
         self.seq, self.buffer = 0, ""
         self.decoder = codecs.getincrementaldecoder("utf-8")("replace")
+        self.receipt, self.answer = receipt, hashlib.sha256(salt)
+        self.counts, self.reported = [0, 0, 0], False
+
+    def _sealed(self, seq, aad, plaintext):
+        ct = seal(self.key, seq, aad, plaintext)
+        self.answer.update(ct)
+        return b64(ct)
+
+    def _count(self, usage):
+        """Folds one usage report in, as Antseed's UsageTally does: the input from the report with the most
+        of it, the largest output."""
+        total, cached, output = counts_of(usage)
+        if total <= 0 and output <= 0:
+            return
+        self.reported = True
+        if total > 0 and total >= self.counts[0]:
+            self.counts[0], self.counts[1] = total, cached
+        self.counts[2] = max(self.counts[2], output)
+
+    def _receipt(self, status):
+        if not self.receipt or not self.reported:
+            return {}
+        signing, channel, request = self.receipt
+        message = receipt_message(self.worker, channel, request, self.answer.hexdigest(), status, self.counts)
+        signature = signing.sign(message.encode(), ec.ECDSA(hashes.SHA256()))
+        return {"antseed_usage_receipt": {"v": 1, "inputTokens": self.counts[0], "cachedInputTokens": self.counts[1],
+                                          "outputTokens": self.counts[2], "signature": b64(signature)}}
 
     def seal_body(self, body, status):
         out = {"antseed_e2e": {"v": VERSION, "worker": self.worker, "salt": self.salt,
-                               "ct": b64(seal(self.key, 0, response_aad(status, 0, True), body))}}
+                               "ct": self._sealed(0, response_aad(status, 0, True), body)}}
         usage = usage_of(body.decode("utf-8", "replace"))
         if usage is not None:
             out["usage"] = usage  # in the clear, so the pool's seller can meter
+            self._count(usage)
+        out.update(self._receipt(status))
         return compact(out).encode()
 
     def push(self, chunk, status):
@@ -133,16 +192,20 @@ class ResponseSealer:
         record = {"seq": seq}
         if end:
             record["end"] = True
-        record["ct"] = b64(seal(self.key, seq, response_aad(status, seq, end), plaintext))
+        record["ct"] = self._sealed(seq, response_aad(status, seq, end), plaintext)
         if seq == 0:
             record.update(worker=self.worker, salt=self.salt)
-        return f"data: {compact({'antseed_e2e': record})}\n\n"
+        out = {"antseed_e2e": record}
+        if end:
+            out.update(self._receipt(status))
+        return f"data: {compact(out)}\n\n"
 
     def _event(self, event, status):
         out = self._record(event.encode(), status, False)
         data = event_data(event)
         usage = usage_of(data) if data else None
         if usage is not None:
+            self._count(usage)
             out += f"data: {compact({'choices': [], 'usage': usage})}\n\n"
         return out
 
@@ -156,11 +219,13 @@ def seal_request(body, recipients):
     content_key = os.urandom(32)
     ct = seal(content_key, 0, request_aad(workers, model), compact(body).encode())
     entries, bases = [], {}
+    wrap_context = wrap_aad(workers, model)
     for worker, worker_point in recipients:
         ephemeral = generate_key()
-        wrap, base = recipient_keys(ephemeral.exchange(ec.ECDH(), public_key(worker_point)), point(ephemeral), worker_point)
+        ephemeral_point = point(ephemeral)
+        wrap, base = recipient_keys(ephemeral.exchange(ec.ECDH(), public_key(worker_point)), ephemeral_point, worker_point)
         bases[worker.lower()] = base
-        entries.append({"worker": worker, "epk": b64(point(ephemeral)), "wk": b64(seal(wrap, 0, wrap_aad(workers, model), content_key))})
+        entries.append({"worker": worker, "epk": b64(ephemeral_point), "wk": b64(seal(wrap, 0, wrap_context, content_key))})
     outer = {"model": model}
     for name in ("stream", "max_tokens", "max_completion_tokens"):
         if name in body:

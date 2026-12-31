@@ -1,18 +1,19 @@
-"""Holds this boot's only private key (P-256; its hash is extended into TPM PCR 15) and runs one rank of the engine.
-head:   checks the second machine's TPM evidence, makes the rank secret, answers sealed requests.
+"""Holds this boot's only private keys (P-256: one decrypts, one signs usage receipts; the hash of both is extended
+into TPM PCR 15) and runs one rank of the engine.
+head:   checks the second machine's TPM evidence and chip, makes the rank secret, answers sealed requests.
 second: takes one rank secret per boot, encrypted to its key, and starts the follower with it.
 
 The protocol on port 8898 is JSON lines, one request a connection. Nothing on it is authenticated and none of
 it needs to be: the evidence proves itself, and requests and answers are Antseed's end-to-end envelopes."""
-import base64, ctypes, glob, hashlib, http.client, json, os, re, socket, socketserver, struct, subprocess, sys, threading, time
+import base64, ctypes, glob, hashlib, http.client, json, os, re, select, socket, socketserver, struct, subprocess, sys, threading, time
 from cryptography.hazmat.primitives.asymmetric import ec
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)  # -I leaves the script's folder out; it is root's and measured
 import e2e, verify  # HERE is /run/sealed-code, unpacked from the initrd (PCR 9)
+from e2e import b64
 
-PORT = 8898
 MODEL_NAME = "DeepSeek-V4.1-Flash-1214"
 SOCKET = "/run/sealed/engine.sock"
 IMA = "/sys/kernel/security/ima/ascii_runtime_measurements_sha256"
@@ -29,8 +30,7 @@ CHECK_MAX_TOKENS, MAX_CHECK_BYTES = 16, 8 * 1024
 MAX_BUFFERED_BYTES = 11 * 1024 * 1024  # sealed it stays under the pool's 15 MiB
 ADDRESS = re.compile(r"0x[0-9a-fA-F]{40}")
 SETTINGS = {}  # engine.json, read by main()
-ROLE = PEER = key = pub = None
-b64 = lambda b: base64.b64encode(b).decode()
+ROLE = PEER = key = pub = signing = signing_pub = None
 read = lambda p, mode="rb": open(p, mode).read()
 
 def tpm(*args):
@@ -144,10 +144,10 @@ def require_same_engine(entries):
             verify.refuse("the second machine does not run what this one runs: " + path)
 
 def check_second():
-    """Fresh TPM evidence from the second machine, judged by the record that came in this initrd.
-    Once the secret is sent, it must still be the same boot: the same key."""
-    pub, pcrs, entries = verify.attest(SETTINGS["peer"], PEER)
-    verify.judge(pcrs, entries, PEER)
+    """Fresh TPM evidence from the second machine, judged by the record that came in this initrd: its chip must
+    be the one recorded. Once the secret is sent, it must still be the same boot: the same key."""
+    pub, _, chip, pcrs, entries = verify.attest(SETTINGS["peer"], PEER)
+    verify.judge(chip, pcrs, entries, PEER)
     require_same_engine(entries)
     if second_key and pub != second_key[0]:
         verify.refuse("the second machine rebooted or was replaced")
@@ -213,14 +213,14 @@ class EngineConnection(http.client.HTTPConnection):
 
 def engine_body(inner, length, check):
     """The request the engine gets: the buyer's fields it may set, under this service's model and limits.
-    A pool's own check (a health probe or join test) stays tiny, as Antseed workers cap it."""
-    body = {name: inner[name] for name in FORWARDED if name in inner}
+    A pool's own check (a health probe or join test) stays tiny."""
+    forwarded = ("messages", "stream") if check else FORWARDED
+    body = {name: inner[name] for name in forwarded if name in inner}
     asked = inner.get("max_tokens", inner.get("max_completion_tokens"))
     limit = max(1, min(int(asked), MAX_TOKENS)) if isinstance(asked, (int, float)) else DEFAULT_MAX_TOKENS
     if check:
         if length > MAX_CHECK_BYTES:
             raise ValueError("check request too large")
-        body = {name: body[name] for name in ("messages", "stream") if name in body}
         limit = min(limit, CHECK_MAX_TOKENS)
         body.update(reasoning_effort="none", chat_template_kwargs={"enable_thinking": False})
     body.update(model=MODEL_NAME, max_tokens=limit, stream=body.get("stream") is True)
@@ -228,9 +228,45 @@ def engine_body(inner, length, check):
         body["stream_options"] = {"include_usage": True}
     return body
 
-def answer(req, send):
-    """Open a sealed request, run it, and send the sealed answer as it arrives. The caller sees only ciphertext
-    (and the token usage, which Antseed's envelope leaves in the clear for metering)."""
+class Gone(Exception):
+    """The caller hung up."""
+
+class Caller:
+    """Watches the caller's connection while a request runs: once it closes, the engine's work is stopped."""
+    def __init__(self, sock):
+        self.gone, self.done, self.engine = threading.Event(), threading.Event(), None
+        if sock is not None:
+            threading.Thread(target=self.watch, args=(sock,), daemon=True).start()
+
+    def watch(self, sock):
+        while not self.done.is_set():
+            try:
+                if select.select([sock], [], [], 0.1)[0]:
+                    if not sock.recv(1, socket.MSG_PEEK):
+                        break
+                    time.sleep(0.1)  # nothing more is expected; don't spin on it
+            except (OSError, ValueError):
+                break
+        if self.done.is_set():
+            return
+        self.gone.set()
+        self.interrupt()
+
+    def interrupt(self):
+        connection = self.engine
+        if connection is not None and connection.sock is not None:
+            try:
+                connection.sock.shutdown(socket.SHUT_RDWR)  # wakes a read waiting on the engine
+            except OSError:
+                pass
+
+    def check(self):
+        if self.gone.is_set():
+            raise Gone()
+
+def answer(req, send, sock=None):
+    """Open a sealed request, run it, and send the sealed answer as it arrives, with a signed receipt of what it
+    used. The caller sees only ciphertext (and the token usage, which Antseed's envelope leaves in the clear)."""
     if not serving.is_set():
         raise RuntimeError("not serving")
     if req["key"] != e2e.point(key).hex():
@@ -238,34 +274,59 @@ def answer(req, send):
         return
     if not ADDRESS.fullmatch(req["worker"]):
         raise ValueError("bad worker address")
-    inner, length, base = e2e.open_request(base64.b64decode(req["body"]), req["worker"], key)
+    sealed = base64.b64decode(req["body"])
+    inner, length, base = e2e.open_request(sealed, req["worker"], key)
     body = engine_body(inner, length, req.get("check") is True)
     send({"accepted": True})
-    with checking:  # no prompt leaves this machine unless the other one still passes
-        try:
-            check_second()
-        except verify.Refused as why:
-            stop(why)
-            raise
-    sealer = e2e.ResponseSealer(base, req["worker"])
+    caller = Caller(sock)
+    try:
+        with checking:  # no prompt leaves this machine unless the other one still passes
+            caller.check()
+            try:
+                check_second()
+            except verify.Refused as why:
+                stop(why)
+                raise
+        channel, request = e2e.request_context(sealed)
+        sealer = e2e.ResponseSealer(base, req["worker"], receipt=(signing, channel, request))
+        run_engine(body, sealer, send, caller)
+    finally:
+        caller.done.set()
+
+def run_engine(body, sealer, send, caller):
     connection = EngineConnection("localhost", timeout=600)
     try:
+        connection.connect()
+        caller.engine = connection
+        caller.check()  # nothing reaches the engine for a caller that already left
         connection.request("POST", "/v1/chat/completions", json.dumps(body), {"Content-Type": "application/json"})
         response = connection.getresponse()
         code = response.status
         if "text/event-stream" in (response.getheader("Content-Type") or ""):
             send({"status": code, "contentType": "text/event-stream"})
+            tail, finished = b"", False
             while chunk := response.read1(65536):
-                if sealed := sealer.push(chunk, code):
-                    send({"data": b64(sealed)})
+                caller.check()
+                tail = (tail + chunk)[-65536:]
+                finished = finished or re.search(rb"(^|\n)data: ?\[DONE\]\r?\n", tail) is not None
+                if part := sealer.push(chunk, code):
+                    send({"data": b64(part)})
+            caller.check()
+            # The end record says the answer is whole. An engine that broke off says so by never sending [DONE].
+            if code < 400 and not finished:
+                raise ValueError("the engine's stream broke off")
             send({"data": b64(sealer.finish(code))})
         else:
             plain = response.read(MAX_BUFFERED_BYTES + 1)
+            caller.check()
             if len(plain) > MAX_BUFFERED_BYTES:
                 raise ValueError("answer too large: ask for a stream")
             send({"status": code, "contentType": "application/json"})
             send({"data": b64(sealer.seal_body(plain, code))})
         send({"end": True})
+    except (OSError, http.client.HTTPException):
+        caller.check()
+        raise
     finally:
         connection.close()  # a caller that hung up stops the engine's work
 
@@ -273,15 +334,16 @@ def secret_box(shared):
     return AESGCM(e2e.hkdf(shared, None, "sealed-tp2-rank-secret", 32))
 
 def make_key():
-    """This boot's service key and the TPM's two keys. PCR 15 must be empty: nothing else recorded a key."""
-    global key, pub
-    key = e2e.generate_key()
-    pub = e2e.point(key)
+    """This boot's service and signing keys and the TPM's two keys. PCR 15 must be empty: nothing else recorded
+    a key."""
+    global key, pub, signing, signing_pub
+    key, signing = e2e.generate_key(), e2e.generate_key()
+    pub, signing_pub = e2e.point(key), e2e.point(signing)
     tpm("tpm2_createek", "-G", "rsa", "-c", "ek.ctx", "-u", "ek.pub")
     tpm("tpm2_createak", "-C", "ek.ctx", "-c", "ak.ctx", "-G", "ecc", "-g", "sha256", "-s", "ecdsa", "-u", "ak.pub", "-n", "ak.name")
     tpm("tpm2_flushcontext", "-t")
     assert pcr(15) == "0" * 64, "another key was already recorded this boot"
-    tpm("tpm2_pcrextend", "15:sha256=" + hashlib.sha256(pub).hexdigest())
+    tpm("tpm2_pcrextend", "15:sha256=" + hashlib.sha256(pub + signing_pub).hexdigest())
 
 attesting = threading.Lock()
 
@@ -313,9 +375,9 @@ def handle(req):
             time.sleep(0.25)
         return {"intermediateCertificate": b64(read(os.path.join(HERE, "own-leaf.cer"))), "secret": b64(read("secret")),
                 "quote": b64(read("q.msg")), "signature": b64(read("q.sig")), "pcrs": pcrs, "imaLog": read(IMA, "r"),
-                "serviceKey": pub.hex()}
+                "serviceKey": pub.hex(), "signingKey": signing_pub.hex()}
     if req["op"] == "key" and ROLE == "head":
-        return {"serviceKey": pub.hex(), "serving": serving.is_set()}
+        return {"serviceKey": pub.hex(), "signingKey": signing_pub.hex(), "serving": serving.is_set()}
     if req["op"] == "status":
         return {"status": status}
     if req["op"] == "secret" and ROLE == "second":
@@ -339,7 +401,7 @@ class Handler(socketserver.StreamRequestHandler):
         try:
             req = json.loads(self.rfile.readline(1 << 23))
             if req["op"] == "e2e" and ROLE == "head":
-                answer(req, self.send)
+                answer(req, self.send, self.connection)
                 return
             if req["op"] in ("key", "status"):
                 reply = handle(req)
@@ -374,7 +436,7 @@ def main():
     if ROLE == "second":
         say("waiting for the rank secret")
     listener = listen() if ROLE == "head" else None
-    server = Server(("0.0.0.0", PORT), Handler)
+    server = Server(("0.0.0.0", verify.PORT), Handler)
     if os.environ.get("NOTIFY_SOCKET"):
         s = socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM)
         s.sendto(b"READY=1", os.environ["NOTIFY_SOCKET"].replace("@", "\0", 1))

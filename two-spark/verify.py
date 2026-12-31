@@ -1,4 +1,5 @@
-"""Buyer side. Sends a prompt only after the Spark proves, through its TPM, that it is sealed.
+"""Buyer side. Sends a prompt only after the Spark proves, through its TPM, that it is sealed, on a chip the
+record names.
   verify.py [--ref DIR] enroll HOST          record what a good boot looks like, in DIR/good-boot.json
                                              (default ref/), the reference format of @antseed/node's
                                              verifyPlatformEvidence
@@ -14,13 +15,13 @@ from cryptography.hazmat.primitives.ciphers import Cipher, algorithms, modes
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
 import e2e
+from e2e import b64
 REF = os.path.join(HERE, "ref")
 PORT = 8898
 PCRS = [0, 2, 4, 7, 8, 9, 10, 12, 14, 15]
 # Files whose content legitimately differs between boots. Only reading them is excused, never executing.
 DATA = ("/var/*", "/run/*", "/etc/cups/printers.conf", "/etc/cups/subscriptions.conf",
         "/root/var/lib/plymouth/boot-duration", "/tmp/syscheck-mountpoint-*/canary.txt", "/tmp/tf-p2p-*/nccl.log")
-b64 = lambda b: base64.b64encode(b).decode()
 un = base64.b64decode
 sha = lambda b: hashlib.sha256(b).digest()
 tpm2b = lambda b: struct.pack(">H", len(b)) + b
@@ -46,7 +47,7 @@ def load_refs(folder):
         root = os.path.join(HERE, "ref", "root.cer")
     path = os.path.join(folder, "good-boot.json")
     good = json.load(open(path)) if os.path.exists(path) else None
-    if good is not None and ("bootPcrs" not in good or any(len(f) != 3 for f in good.get("files", []))):
+    if good is not None and ("bootPcrs" not in good or not good.get("chips") or any(len(f) != 3 for f in good.get("files", []))):
         refuse(path + " is in the old format: delete it and enroll again")
     return {"root": x509.load_der_x509_certificate(open(root, "rb").read()), "good": good}
 
@@ -63,11 +64,16 @@ def is_ca(cert):
     except x509.ExtensionNotFound:
         return False
 
-def chip_key(der, intermediate, refs):
-    """The TPM's factory key, accepted only if its certificate chains, through the intermediate the machine
-    sent, to the chip maker's root held here."""
+def endorsement(der):
+    """(certificate, chip id) of the TPM's factory certificate, without the padding NV storage may add. The chip
+    id is the SHA-256 of the certificate: what a record names to mean this machine and no other."""
     der = der[: int.from_bytes(der[2:4], "big") + 4]
-    cert, middle, root = x509.load_der_x509_certificate(der), x509.load_der_x509_certificate(intermediate), refs["root"]
+    return x509.load_der_x509_certificate(der), sha(der).hex()
+
+def verify_chip_certificate(cert, intermediate, refs):
+    """Accepts the factory certificate only if it chains, through the intermediate the machine sent, to the chip
+    maker's root held here. That shows a real TPM of the maker, not which machine it is in: see judge()."""
+    middle, root = x509.load_der_x509_certificate(intermediate), refs["root"]
     try:
         cert.verify_directly_issued_by(middle)
         middle.verify_directly_issued_by(root)
@@ -75,7 +81,6 @@ def chip_key(der, intermediate, refs):
             raise ValueError
     except Exception:
         refuse("the TPM certificate is not from the chip maker")
-    return cert.public_key()
 
 def kdfa(key, label, context, bits):
     return hmac.new(key, struct.pack(">I", 1) + label + b"\0" + context + struct.pack(">I", bits), hashlib.sha256).digest()[: bits // 8]
@@ -168,32 +173,37 @@ def evidence(host, refs):
     ak, name = attestation_key(un(identity["akPublic"]))
     secret, nonce = os.urandom(32), os.urandom(32)
     # The intermediate is checked against the root after the answer; the EK is only used to wrap the secret.
-    der = un(identity["ekCertificate"])
-    ek = x509.load_der_x509_certificate(der[: int.from_bytes(der[2:4], "big") + 4]).public_key()
-    reply = call(host, {"op": "attest", "nonce": nonce.hex(), "credential": b64(make_credential(ek, name, secret))})
-    chip_key(der, un(reply["intermediateCertificate"]), refs)
+    cert, chip = endorsement(un(identity["ekCertificate"]))
+    reply = call(host, {"op": "attest", "nonce": nonce.hex(), "credential": b64(make_credential(cert.public_key(), name, secret))})
+    verify_chip_certificate(cert, un(reply["intermediateCertificate"]), refs)
     if un(reply["secret"]) != secret:
         refuse("the signing key is not inside the certified chip")
     pcrs = check_quote(ak, reply, nonce)
-    return reply, pcrs
+    return reply, chip, pcrs
 
 def attest(host, refs):
-    reply, pcrs = evidence(host, refs)
+    """(service key, signing key, chip id, PCRs, log entries) of a machine that answered a fresh challenge."""
+    reply, chip, pcrs = evidence(host, refs)
     entries = check_log(reply["imaLog"], pcrs)
-    pub = bytes.fromhex(reply["serviceKey"])
+    pub, signing = bytes.fromhex(reply["serviceKey"]), bytes.fromhex(reply["signingKey"])
     e2e.public_key(pub)
-    if pcrs["15"] != sha(bytes(32) + sha(pub)).hex():
-        refuse("this is not the key recorded at boot")
-    return pub, pcrs, entries
+    e2e.public_key(signing)
+    if pcrs["15"] != sha(bytes(32) + sha(pub + signing)).hex():
+        refuse("these are not the keys recorded at boot")
+    return pub, signing, chip, pcrs, entries
 
 def boot_of(pcrs):
     return {i: pcrs[i] for i in ("0", "2", "4", "7", "8", "9", "14")}
 
-def judge(pcrs, entries, refs):
-    """The boot is the recorded one, and nothing ran or was read by root that the record lacks."""
+def judge(chip, pcrs, entries, refs):
+    """The machine is one the record names, its boot is the recorded one, and nothing ran or was read by root that
+    the record lacks. Anyone can write a good boot's values into a TPM module of their own, so a record that names
+    no chip accepts no machine."""
     good = refs["good"]
     if not good:
         refuse("no record of a good boot")
+    if chip not in good.get("chips", []):
+        refuse(f"this TPM chip is not the recorded machine's: {chip}")
     if pcrs["12"] == "0" * 64:
         refuse("programs were not recorded: the IMA policy was not loaded")
     if set(good["bootPcrs"].get("9", "0")) == {"0"}:
@@ -207,12 +217,16 @@ def judge(pcrs, entries, refs):
     if unknown:
         refuse(f"{len(unknown)} unexpected programs or files, e.g. " + ", ".join(p for p, _, _ in unknown[:6]))
 
-def record(folder, refs, pcrs, entries):
-    """Adds this boot to the record: {bootPcrs, files: [[path, digest, executed]], dataPaths}."""
+def record(folder, refs, chip, pcrs, entries):
+    """Adds this boot to the record: {chips, bootPcrs, files: [[path, digest, executed]], dataPaths}. A record is
+    of one machine: its chip is fixed by the first boot recorded."""
+    chips = (refs["good"] or {}).get("chips") or [chip]
+    if chip not in chips:
+        refuse(f"the record is of another TPM chip than this one ({chip}): delete it to record this machine")
     os.makedirs(folder, exist_ok=True)
     files = set(entries) | {tuple(f) for f in (refs["good"] or {}).get("files", [])}
     with open(os.path.join(folder, "good-boot.json"), "w") as out:
-        json.dump({"bootPcrs": boot_of(pcrs), "files": sorted(files), "dataPaths": list(DATA)}, out)
+        json.dump({"chips": chips, "bootPcrs": boot_of(pcrs), "files": sorted(files), "dataPaths": list(DATA)}, out)
     return len(files)
 
 def ask(host, pub, prompt, limit):
@@ -247,14 +261,14 @@ def main():
     if mode not in ("enroll", "run"):
         refuse("unknown mode " + mode)
     refs = load_refs(folder)
-    pub, pcrs, entries = attest(host, refs)
+    pub, _, chip, pcrs, entries = attest(host, refs)
     if mode == "enroll":
         if pcrs["12"] == "0" * 64:
             refuse("programs were not recorded: the IMA policy was not loaded")
-        print(f"enrolled: {record(folder, refs, pcrs, entries)} programs and files")
+        print(f"enrolled TPM chip {chip}: check it is this machine's. {record(folder, refs, chip, pcrs, entries)} programs and files")
         return
-    judge(pcrs, entries, refs)
-    print(f"VERIFIED: real TPM, expected boot, {len(entries)} log entries all expected, key recorded at boot")
+    judge(chip, pcrs, entries, refs)
+    print(f"VERIFIED: real TPM, expected boot, {len(entries)} log entries all expected, keys recorded at boot")
     print(ask(host, pub, args[2] if len(args) > 2 else "Say hello in one sentence.", int(args[3]) if len(args) > 3 else 300))
 
 if __name__ == "__main__":

@@ -8,17 +8,17 @@ their own after a reboot and a client verified them and got answers. **This vers
 It changes the service key to P-256, speaks Antseed's envelope, and adds boot changes (below); it is tested only
 on a software TPM (`test/`). It has had no outside review.
 
-**Not private through a pool yet.** Antseed's pool and buyers do not carry or check this evidence. A pool
-buyer encrypts to whatever key the worker certified, and the worker runs on a machine the owner controls. The
-owner could certify a key of their own and read the prompts. A buyer is protected only by checking the head
-themselves (`verify.py`, or `test/check-evidence.mjs`) and confirming the pool hands them that same service key.
+**Through a pool.** Antseed's pool and buyers (with the release that adds the proof gate) each challenge this
+service themselves and check the evidence against reference values of their own, before the pool admits a worker
+and before a buyer encrypts anything. Antseed publishes no boot record yet, so until one is published or
+configured, no pool admits the machine and no buyer sends it anything.
 
 ## What is checked
 
 | Who | Checks | Does not check |
 | --- | --- | --- |
-| Buyer | The head: certified TPM, boot (PCR 0, 2, 4, 7, 8, 9, 14), every program run and file root read, no measurement violations, key in PCR 15. That covers the head's code, engine settings and its record of the second machine. | The second machine directly. It relies on the head's measured code. |
-| Head | The second, the same way, against the record of it in the head's initrd: before sending the secret, again before using it, again when the engine is up, and before every prompt. The key must stay the same. | |
+| Buyer | The head: certified TPM, a chip the record names, boot (PCR 0, 2, 4, 7, 8, 9, 14), every program run and file root read, no measurement violations, both keys in PCR 15. That covers the head's code, engine settings and its record of the second machine. | The second machine directly. It relies on the head's measured code. |
+| Head | The second, the same way, against the record of it in the head's initrd, **including its TPM chip**: before sending the secret, again before using it, again when the engine is up, and before every prompt. The key must stay the same. A record that names no chip accepts no machine. | |
 | Second | Only itself (its one-way locks). | **Who sent the secret.** |
 
 The second machine holds no user data, so it does not need to know the sender. A stranger on its
@@ -30,11 +30,16 @@ give them the real secret or any buyer data. Put port 8898 on the direct link on
 
 | Key | Where | Why |
 | --- | --- | --- |
-| Service key, P-256, decrypts requests and answers | Inside: memory only, new each boot, hash in PCR 15 | It is what the evidence vouches for. |
+| Service key, P-256, decrypts requests and answers | Inside: memory only, new each boot, hashed with the signing key into PCR 15 | It is what the evidence vouches for. |
+| Signing key, P-256, signs each answer's usage receipt | Inside, beside the service key | The relaying worker can't read an answer: the receipt is how it knows what it is owed, and neither it nor the pool can make one. |
 | TPM attestation key, ECDSA P-256 | In the TPM | Signs the quote. |
 | Worker key (secp256k1): pool identity, signs the key certificate, receives earnings | **Outside**, with the Antseed worker | Inside it would be new every boot (a new worker each time, earnings left behind) or saved on a disk root can read. The certificate only says which worker claims a key; trust in the key comes from the TPM evidence. |
 
-The pool connection, wallet and payments are all outside the measured boot. Free requests only, for now.
+The pool connection, wallet and payments are all outside the measured boot.
+
+Each answer carries `antseed_usage_receipt`, in the clear: the input, cached input and output tokens, signed over
+the worker, the payment channel, the request's ciphertext, the answer's ciphertext and the HTTP status. The
+buyer checks it before paying, and the worker before counting what it is owed.
 
 ## Serving a Colony pool
 
@@ -60,7 +65,7 @@ The service on port 8898 takes JSON lines, one request per connection:
 | `op` | Reply |
 | --- | --- |
 | `identity`, `attest` | The `PlatformIdentity` and `PlatformEvidence` of `@antseed/node`, field for field |
-| `key` (head) | `serviceKey`, `serving` |
+| `key` (head) | `serviceKey`, `signingKey`, `serving` |
 | `e2e` (head): `worker`, `key`, `check`, `body` (base64 sealed request) | `accepted`; `status`, `contentType`; `data` (base64 sealed bytes) lines; `end`. `error` at any point |
 | `status` | What the service is doing |
 
@@ -118,8 +123,13 @@ On both Sparks:
 - Check HCA and interface names in `engine-*.json`, and `peer` in `engine-head.json`.
 - `shortcuts.txt`, identical on both machines: see "Files you create yourself".
 - `ref/leaf.cer` on each Spark: that machine's own TPM intermediate certificate (below).
+- `ref/root.cer`, the maker's root (Nuvoton `NPCTxxx ECC521 RootCA`), ships in this folder. The machine you
+  `enroll` from and the head both need it.
+- Each machine's TPM chip id, read on the machine itself (`sudo tpm2_nvread 0x01c00002 | openssl x509 -inform
+  der -noout -fingerprint -sha256`): `enroll` prints the one it records, and it must be that one.
 - **A way back in (below), tried on both machines.**
-- An older version installed? Its records are in an old format: delete `good-boot.json` files and start at 1.
+- An older version installed? Its records name no TPM chip and are refused: delete `good-boot.json` files and
+  start at 1.
 
 ## Bring-up, in order
 
@@ -147,7 +157,7 @@ sudo touch /etc/sealed-enforce && sudo update-initramfs -u && sudo update-grub &
     the same check an Antseed buyer's code runs.
 12. **Worker machine:** start the worker (above).
 
-`good-boot.json` is `@antseed/node`'s reference: `{bootPcrs, files: [[path, digest, executed]], dataPaths}`.
+`good-boot.json` is `@antseed/node`'s reference: `{chips, bootPcrs, files: [[path, digest, executed]], dataPaths}`.
 `enroll` adds to the file; delete it to start over. Log in to a Spark after recording and what you run is new:
 the check refuses until a reboot.
 
