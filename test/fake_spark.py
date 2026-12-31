@@ -44,7 +44,8 @@ class Machine:
         self.ak = ec.generate_private_key(ec.SECP256R1())
         der = lambda c: c.public_bytes(serialization.Encoding.DER)
         self.intermediate = der(certificate("Test TPM CA", "Test TPM Root", middle.public_key(), maker.key, True))
-        self.ek_cert = der(certificate("Test TPM", "Test TPM CA", self.ek.public_key(), middle, False)) + b"\xff" * 16
+        self.ek_der = der(certificate("Test TPM", "Test TPM CA", self.ek.public_key(), middle, False))
+        self.ek_cert = self.ek_der + b"\xff" * 16  # padded, as NV storage holds it
         numbers = self.ak.public_key().public_numbers()
         self.ak_area = (be(0x23, 2) + be(0x0B, 2) + be(0x00050072, 4) + sized(b"") + be(0x10, 2) + be(0x18, 2) +
                         be(0x0B, 2) + be(0x03, 2) + be(0x10, 2) + sized(be(numbers.x, 32)) + sized(be(numbers.y, 32)))
@@ -59,7 +60,7 @@ class Machine:
         self.server.tpm = self.tpm
 
     def chip(self):
-        return sha(self.ek_cert.rstrip(b"\xff")).hex()
+        return sha(self.ek_der).hex()
 
     def path(self, name):
         return os.path.join(self.dir, name)
@@ -150,6 +151,7 @@ class Engine(http.server.ThreadingHTTPServer):
         super().__init__(("127.0.0.1", 0), EngineHandler)
         self.requests = []
         self.broken, self.hold, self.dropped = False, None, threading.Event()
+        self.short, self.stall, self.tail = False, None, None
         threading.Thread(target=self.serve_forever, daemon=True).start()
 
 class EngineHandler(http.server.BaseHTTPRequestHandler):
@@ -177,7 +179,17 @@ class EngineHandler(http.server.BaseHTTPRequestHandler):
             kind = "application/json"
         self.send_response(200)
         self.send_header("Content-Type", kind)
+        if self.server.short:  # declares more than it sends
+            self.send_header("Content-Length", str(len(data) + 100))
         self.end_headers()
+        if self.server.stall is not None:  # headers, then nothing: notes when the service gives up
+            self.wfile.flush()
+            self.connection.settimeout(10)
+            if not self.connection.recv(1):
+                self.server.dropped.set()
+            return
+        if body["stream"] and self.server.tail is not None:
+            data = data.replace("data: [DONE]\n\n", self.server.tail)
         self.wfile.write(data.encode())
 
     def log_message(self, *args):

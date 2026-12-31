@@ -146,12 +146,12 @@ def require_same_engine(entries):
 def check_second():
     """Fresh TPM evidence from the second machine, judged by the record that came in this initrd: its chip must
     be the one recorded. Once the secret is sent, it must still be the same boot: the same key."""
-    pub, _, chip, pcrs, entries = verify.attest(SETTINGS["peer"], PEER)
-    verify.judge(chip, pcrs, entries, PEER)
-    require_same_engine(entries)
-    if second_key and pub != second_key[0]:
+    boot = verify.attest(SETTINGS["peer"], PEER)
+    verify.judge(boot.chip, boot.pcrs, boot.entries, PEER)
+    require_same_engine(boot.entries)
+    if second_key and boot.service_key != second_key[0]:
         verify.refuse("the second machine rebooted or was replaced")
-    return pub
+    return boot.service_key
 
 def send_secret(peer_point, secret):
     mine = e2e.generate_key()
@@ -231,36 +231,40 @@ def engine_body(inner, length, check):
 class Gone(Exception):
     """The caller hung up."""
 
+def closed(sock):
+    """Whether the other end of `sock` hung up."""
+    try:
+        return bool(select.select([sock], [], [], 0)[0]) and not sock.recv(1, socket.MSG_PEEK)
+    except (OSError, ValueError):
+        return True
+
 class Caller:
     """Watches the caller's connection while a request runs: once it closes, the engine's work is stopped."""
     def __init__(self, sock):
-        self.gone, self.done, self.engine = threading.Event(), threading.Event(), None
+        self.sock, self.engine = sock, None  # engine: the socket to it, held here because http.client may let go
+        self.gone, self.done = threading.Event(), threading.Event()
         if sock is not None:
-            threading.Thread(target=self.watch, args=(sock,), daemon=True).start()
+            threading.Thread(target=self.watch, daemon=True).start()
 
-    def watch(self, sock):
-        while not self.done.is_set():
-            try:
-                if select.select([sock], [], [], 0.1)[0]:
-                    if not sock.recv(1, socket.MSG_PEEK):
-                        break
-                    time.sleep(0.1)  # nothing more is expected; don't spin on it
-            except (OSError, ValueError):
-                break
-        if self.done.is_set():
-            return
-        self.gone.set()
-        self.interrupt()
+    def watch(self):
+        while not self.done.wait(0.1):
+            if closed(self.sock):
+                self.gone.set()
+                self.interrupt()
+                return
 
     def interrupt(self):
-        connection = self.engine
-        if connection is not None and connection.sock is not None:
+        engine = self.engine
+        if engine is not None:
             try:
-                connection.sock.shutdown(socket.SHUT_RDWR)  # wakes a read waiting on the engine
+                engine.shutdown(socket.SHUT_RDWR)  # wakes a read waiting on the engine
             except OSError:
                 pass
 
     def check(self):
+        """Raises once the caller has left, looking at the connection now: the watcher may not have yet."""
+        if not self.gone.is_set() and self.sock is not None and closed(self.sock):
+            self.gone.set()
         if self.gone.is_set():
             raise Gone()
 
@@ -274,7 +278,7 @@ def answer(req, send, sock=None):
         return
     if not ADDRESS.fullmatch(req["worker"]):
         raise ValueError("bad worker address")
-    sealed = base64.b64decode(req["body"])
+    sealed = json.loads(base64.b64decode(req["body"]))
     inner, length, base = e2e.open_request(sealed, req["worker"], key)
     body = engine_body(inner, length, req.get("check") is True)
     send({"accepted": True})
@@ -297,30 +301,32 @@ def run_engine(body, sealer, send, caller):
     connection = EngineConnection("localhost", timeout=600)
     try:
         connection.connect()
-        caller.engine = connection
+        caller.engine = connection.sock
         caller.check()  # nothing reaches the engine for a caller that already left
         connection.request("POST", "/v1/chat/completions", json.dumps(body), {"Content-Type": "application/json"})
         response = connection.getresponse()
         code = response.status
         if "text/event-stream" in (response.getheader("Content-Type") or ""):
             send({"status": code, "contentType": "text/event-stream"})
-            tail, finished = b"", False
             while chunk := response.read1(65536):
                 caller.check()
-                tail = (tail + chunk)[-65536:]
-                finished = finished or re.search(rb"(^|\n)data: ?\[DONE\]\r?\n", tail) is not None
                 if part := sealer.push(chunk, code):
                     send({"data": b64(part)})
             caller.check()
-            # The end record says the answer is whole. An engine that broke off says so by never sending [DONE].
-            if code < 400 and not finished:
+            tail = sealer.finish(code)
+            # The end record says the answer is whole. An engine that broke off never sent its [DONE] event.
+            if not sealer.complete:
                 raise ValueError("the engine's stream broke off")
-            send({"data": b64(sealer.finish(code))})
+            send({"data": b64(tail)})
         else:
             plain = response.read(MAX_BUFFERED_BYTES + 1)
             caller.check()
             if len(plain) > MAX_BUFFERED_BYTES:
                 raise ValueError("answer too large: ask for a stream")
+            if response.length:  # fewer bytes than the engine declared
+                raise ValueError("the engine's answer broke off")
+            if code < 400:
+                json.loads(plain)  # an answer with no declared length is whole only if it parses
             send({"status": code, "contentType": "application/json"})
             send({"data": b64(sealer.seal_body(plain, code))})
         send({"end": True})

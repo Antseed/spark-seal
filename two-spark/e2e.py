@@ -65,9 +65,13 @@ def response_key(base, salt):
 
 ZERO_CHANNEL = "0x" + "00" * 32
 
+def parsed(body):
+    """A sealed request's JSON: taken as it is when already parsed, as its ciphertext can be large."""
+    return body if isinstance(body, dict) else json.loads(body)
+
 def request_context(body):
     """(payment channel, SHA-256 of the ciphertext) of a sealed request: what its receipt names."""
-    envelope = json.loads(body)["antseed_e2e"]
+    envelope = parsed(body)["antseed_e2e"]
     channel = envelope.get("channel")
     if not isinstance(channel, str) or not re.fullmatch(r"0x[0-9a-fA-F]{64}", channel):
         channel = ZERO_CHANNEL
@@ -94,7 +98,7 @@ def receipt_message(worker, channel, request, answer, status, counts):
 
 def open_request(body, worker, key):
     """(plaintext JSON object, plaintext length, response base key) of a request sealed to `key` for `worker`."""
-    outer = json.loads(body)
+    outer = parsed(body)
     envelope, model = outer["antseed_e2e"], outer["model"]
     if envelope["v"] != VERSION or not isinstance(model, str):
         raise ValueError("unsupported envelope")
@@ -141,6 +145,7 @@ class ResponseSealer:
         self.decoder = codecs.getincrementaldecoder("utf-8")("replace")
         self.receipt, self.answer = receipt, hashlib.sha256(salt)
         self.counts, self.reported = [0, 0, 0], False
+        self.complete = False  # a whole `data: [DONE]` event was sealed: the engine finished its stream
 
     def _sealed(self, seq, aad, plaintext):
         ct = seal(self.key, seq, aad, plaintext)
@@ -203,6 +208,7 @@ class ResponseSealer:
     def _event(self, event, status):
         out = self._record(event.encode(), status, False)
         data = event_data(event)
+        self.complete = self.complete or data == "[DONE]"
         usage = usage_of(data) if data else None
         if usage is not None:
             self._count(usage)

@@ -1,6 +1,6 @@
 """server.py and verify.py end to end on a software TPM (fake_spark.py). With ANTSEED_REPO set to a built
 Antseed checkout, the same evidence is also judged by @antseed/node's verifyPlatformEvidence."""
-import json, os, subprocess, sys, tempfile, threading, time, unittest, warnings
+import json, os, subprocess, sys, tempfile, threading, time, types, unittest, warnings
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
 import fake_spark
@@ -14,7 +14,7 @@ maker = Maker()
 def antseed_counts(receipt, bound, signing_key):
     """The counts @antseed/node's verifyUsageReceipt accepts, or "null"."""
     done = subprocess.run(["node", os.path.join(HERE, "check-receipt.mjs"), REPO], capture_output=True, text=True,
-                          input=json.dumps({"receipt": receipt, "bound": bound, "signingKey": signing_key}))
+                          input=json.dumps({"receipt": receipt, "bound": bound, "signingKey": signing_key}), timeout=60)
     return done.stdout.strip() or done.stderr
 
 def serving_head(test, **kwargs):
@@ -40,7 +40,7 @@ def antseed_verdict(folder):
     with open(root, "wb") as f:
         f.write(maker.pem())
     done = subprocess.run(["node", os.path.join(HERE, "check-evidence.mjs"), f"127.0.0.1:{verify.PORT}",
-                           os.path.join(folder, "good-boot.json"), REPO, root], capture_output=True, text=True)
+                           os.path.join(folder, "good-boot.json"), REPO, root], capture_output=True, text=True, timeout=60)
     return done.stdout.strip()
 
 class Evidence(unittest.TestCase):
@@ -83,26 +83,41 @@ class Evidence(unittest.TestCase):
         with self.assertRaisesRegex(verify.Refused, "not from the chip maker"):
             verify.attest("127.0.0.1", {"root": Maker().root, "good": None})
 
-class Requests(unittest.TestCase):
-    def ask(self, machine, body, check=False, key=None):
-        worker = "0x" + "4" * 40
-        pub = e2e.point(machine.server.key)
-        sealed, bases = e2e.seal_request(body, [(worker, pub)])
-        replies = []
-        request = {"op": "e2e", "worker": worker, "key": (key or pub).hex(), "check": check, "body": e2e.b64(sealed)}
-        with fake_spark.verify.socket.create_connection(("127.0.0.1", verify.PORT)) as s:
-            s.sendall(json.dumps(request).encode() + b"\n")
-            replies = [json.loads(line) for line in s.makefile("rb")]
-        self.sent = sealed
-        return replies, b"".join(e2e.un(r.get("data", "")) for r in replies), bases
+WORKER = "0x" + "4" * 40
 
+def sealed_request(machine, body, check=False, key=None):
+    pub = e2e.point(machine.server.key)
+    sealed, bases = e2e.seal_request(body, [(WORKER, pub)])
+    request = {"op": "e2e", "worker": WORKER, "key": (key or pub).hex(), "check": check, "body": e2e.b64(sealed)}
+    return request, sealed, bases
+
+def send_line(request):
+    """A connection to the service with `request` sent on it."""
+    s = verify.socket.create_connection(("127.0.0.1", verify.PORT), timeout=15)
+    s.sendall(json.dumps(request).encode() + b"\n")
+    return s
+
+def ask(machine, body, check=False, key=None):
+    request, sealed, bases = sealed_request(machine, body, check, key)
+    with send_line(request) as s:
+        replies = [json.loads(line) for line in s.makefile("rb")]
+    return replies, b"".join(e2e.un(r.get("data", "")) for r in replies), bases, sealed
+
+def records(data, stream):
+    """The JSON records of a sealed answer, as they travel in the clear."""
+    if not stream:
+        return [json.loads(data)]
+    return [json.loads(line[6:]) for line in data.decode().split("\n") if line.startswith("data: ")]
+
+class Requests(unittest.TestCase):
     def test_answers_sealed_and_forwards_only_what_a_buyer_may_set(self):
         machine, engine = serving_head(self)
         body = {"model": "m", "messages": [{"role": "user", "content": "private words"}], "max_tokens": 999999,
                 "keep_seconds": 60, "n": 4, "temperature": 0.5}
-        replies, data, bases = self.ask(machine, body)
+        replies, data, bases, _ = ask(machine, body)
         self.assertEqual([sorted(r)[0] for r in replies], ["accepted", "contentType", "data", "end"])
-        self.assertNotIn("Hello", data.decode())
+        # In the clear: the envelope, the usage and its signature, never what was said.
+        self.assertEqual([sorted(r) for r in records(data, False)], [["antseed_e2e", "antseed_usage_receipt", "usage"]])
         self.assertEqual(json.loads(e2e.open_body(data, 200, bases))["choices"][0]["message"]["content"], "Hello")
         self.assertEqual(json.loads(data)["usage"]["total_tokens"], 9)
         self.assertEqual(engine.requests[0], {"model": "DeepSeek-V4.1-Flash-1214", "messages": body["messages"],
@@ -110,26 +125,28 @@ class Requests(unittest.TestCase):
 
     def test_streams(self):
         machine, engine = serving_head(self)
-        replies, data, bases = self.ask(machine, {"model": "m", "messages": [], "stream": True})
+        replies, data, bases, _ = ask(machine, {"model": "m", "messages": [], "stream": True})
         self.assertIn('"content":', e2e.open_stream(data, 200, bases).replace(": ", ":"))
-        self.assertNotIn("Hel", data.decode())
+        for record in records(data, True):
+            self.assertLessEqual(set(record), {"antseed_e2e", "antseed_usage_receipt", "usage", "choices"})
+            self.assertEqual(record.get("choices", []), [])
         self.assertEqual(engine.requests[0]["stream_options"], {"include_usage": True})
         self.assertEqual(replies[-1], {"end": True})
 
     def test_keeps_a_pool_check_tiny(self):
         machine, engine = serving_head(self)
-        self.ask(machine, {"model": "m", "messages": [], "max_tokens": 500, "tools": []}, check=True)
+        ask(machine, {"model": "m", "messages": [], "max_tokens": 500, "tools": []}, check=True)
         self.assertEqual((engine.requests[0]["max_tokens"], engine.requests[0]["reasoning_effort"]), (16, "none"))
         self.assertNotIn("tools", engine.requests[0])
-        replies, _, _ = self.ask(machine, {"model": "m", "messages": [{"role": "user", "content": "x" * 9000}]}, check=True)
+        replies, _, _, _ = ask(machine, {"model": "m", "messages": [{"role": "user", "content": "x" * 9000}]}, check=True)
         self.assertEqual(replies, [{"error": "ValueError"}])
 
     def test_names_a_replaced_key_and_keeps_errors_to_their_type(self):
         machine, engine = serving_head(self)
-        replies, _, _ = self.ask(machine, {"model": "m", "messages": []}, key=e2e.point(e2e.generate_key()))
+        replies, _, _, _ = ask(machine, {"model": "m", "messages": []}, key=e2e.point(e2e.generate_key()))
         self.assertEqual(replies, [{"error": "key_changed"}])
         machine.server.serving.clear()
-        replies, _, _ = self.ask(machine, {"model": "m", "messages": []})
+        replies, _, _, _ = ask(machine, {"model": "m", "messages": []})
         self.assertEqual(replies, [{"error": "RuntimeError"}])
         self.assertEqual(engine.requests, [])
 
@@ -138,7 +155,7 @@ class Requests(unittest.TestCase):
         self.assertEqual(verify.ask("127.0.0.1", e2e.point(machine.server.key), "hi", 20), "Hello")
 
 class TwoMachines(unittest.TestCase):
-    def pair(self, change_record=lambda record: None):
+    def pair(self, change_record=lambda record: None, once=False):
         """A head pairing with a second machine, its record of it changed by `change_record`. Returns the head
         and what each engine was started with."""
         second = Machine(maker, "second")
@@ -161,9 +178,12 @@ class TwoMachines(unittest.TestCase):
         second.server.start_engine = lambda secret: got.update(second=secret)
         server.start_engine = lambda secret, listener: got.update(head=secret)
         server.wait_ready = lambda: None
+        if once:  # the head retries a refused machine for ever: end it at its first wait
+            server.time = types.SimpleNamespace(sleep=lambda seconds: sys.exit())
         done = threading.Thread(target=server.pair, args=(None,), daemon=True)
         done.start()
-        done.join(5)
+        done.join(10)
+        self.assertFalse(done.is_alive())
         return server, got
 
     def test_head_checks_the_second_and_hands_it_one_secret(self):
@@ -175,7 +195,7 @@ class TwoMachines(unittest.TestCase):
     def test_head_gives_no_secret_to_another_chip_or_to_a_record_that_names_none(self):
         # The same boot, program log and maker: only the chip says it is not the second machine.
         for change in (lambda r: r.update(chips=["0" * 64]), lambda r: r.pop("chips"), lambda r: r.update(chips=[])):
-            server, got = self.pair(change)
+            server, got = self.pair(change, once=True)
             self.assertEqual(got, {})
             self.assertIn("this TPM chip is not the recorded machine's", server.status)
 
@@ -197,13 +217,10 @@ class TwoMachines(unittest.TestCase):
 
 class Receipts(unittest.TestCase):
     """What an answer used, signed by the key measured beside the service key."""
-    ask = Requests.ask
-
     def check(self, stream):
         machine, _ = serving_head(self)
-        replies, data, bases = self.ask(machine, {"model": "m", "messages": [], "stream": stream})
-        records = [data.decode()] if not stream else [line[6:] for line in data.decode().split("\n") if line.startswith("data: ")]
-        parsed = [json.loads(record) for record in records]
+        _, data, _, sent = ask(machine, {"model": "m", "messages": [], "stream": stream})
+        parsed = records(data, stream)
         receipt = next(p["antseed_usage_receipt"] for p in parsed if "antseed_usage_receipt" in p)
         sealed = [p["antseed_e2e"] for p in parsed if "antseed_e2e" in p]
         answer = fake_spark.hashlib.sha256(e2e.un(sealed[0]["salt"]))
@@ -211,12 +228,12 @@ class Receipts(unittest.TestCase):
             answer.update(e2e.un(envelope["ct"]))
         counts = (receipt["inputTokens"], receipt["cachedInputTokens"], receipt["outputTokens"])
         self.assertEqual(counts, (7, 0, 2))
-        channel, request = e2e.request_context(self.sent)
-        message = e2e.receipt_message("0x" + "4" * 40, channel, request, answer.hexdigest(), 200, counts)
+        channel, request = e2e.request_context(sent)
+        message = e2e.receipt_message(WORKER, channel, request, answer.hexdigest(), 200, counts)
         machine.server.signing.public_key().verify(e2e.un(receipt["signature"]), message.encode(),
                                                    e2e.ec.ECDSA(fake_spark.hashes.SHA256()))
         if REPO:
-            self.assertEqual(antseed_counts(receipt, {"worker": "0x" + "4" * 40, "channel": channel, "request": request,
+            self.assertEqual(antseed_counts(receipt, {"worker": WORKER, "channel": channel, "request": request,
                                                       "answer": answer.hexdigest(), "status": 200},
                                             e2e.point(machine.server.signing).hex()), "7,0,2")
 
@@ -227,15 +244,24 @@ class Receipts(unittest.TestCase):
         self.check(True)
 
 class BrokenOff(unittest.TestCase):
-    ask = Requests.ask
-
-    def test_an_engine_stream_without_done_is_never_marked_whole(self):
-        machine, engine = serving_head(self)
-        engine.broken = True
-        replies, data, bases = self.ask(machine, {"model": "m", "messages": [], "stream": True})
+    def assert_not_whole(self, replies, data):
         self.assertIn("error", replies[-1])
         self.assertNotIn({"end": True}, replies)
         self.assertNotIn('"end":true', data.decode())
+
+    def test_a_stream_without_its_done_event_is_never_marked_whole(self):
+        # Cut off before it, or ending in a longer event that only has a line reading [DONE].
+        for tail in ("", "data: [DONE]\ndata: and more\n\n"):
+            machine, engine = serving_head(self)
+            engine.tail = tail
+            replies, data, _, _ = ask(machine, {"model": "m", "messages": [], "stream": True})
+            self.assert_not_whole(replies, data)
+
+    def test_a_buffered_answer_cut_short_is_never_marked_whole(self):
+        machine, engine = serving_head(self)
+        engine.short = True
+        replies, data, _, _ = ask(machine, {"model": "m", "messages": []})
+        self.assert_not_whole(replies, data)
 
     def test_a_caller_that_left_before_the_engine_was_asked_costs_nothing(self):
         machine, engine = serving_head(self)
@@ -245,34 +271,33 @@ class BrokenOff(unittest.TestCase):
             asked.set()
             release.wait(10)
         machine.server.check_second = paused
-        sealed, _ = e2e.seal_request({"model": "m", "messages": []}, [("0x" + "4" * 40, e2e.point(machine.server.key))])
-        request = {"op": "e2e", "worker": "0x" + "4" * 40, "key": e2e.point(machine.server.key).hex(), "check": False,
-                   "body": e2e.b64(sealed)}
-        s = verify.socket.create_connection(("127.0.0.1", verify.PORT))
-        s.sendall(json.dumps(request).encode() + b"\n")
+        request, _, _ = sealed_request(machine, {"model": "m", "messages": []})
+        s = send_line(request)
         self.assertTrue(asked.wait(10))
         s.close()
-        time.sleep(0.5)
-        release.set()
+        release.set()  # at once: before the watcher need have looked
         time.sleep(0.5)
         self.assertEqual(engine.requests, [])
 
-    def test_a_caller_leaving_stops_a_buffered_answer(self):
+    def leave_once_asked(self, hold):
         machine, engine = serving_head(self)
-        engine.hold = threading.Event()
-        self.addCleanup(engine.hold.set)
-        sealed, _ = e2e.seal_request({"model": "m", "messages": []}, [("0x" + "4" * 40, e2e.point(machine.server.key))])
-        request = {"op": "e2e", "worker": "0x" + "4" * 40, "key": e2e.point(machine.server.key).hex(), "check": False,
-                   "body": e2e.b64(sealed)}
-        s = verify.socket.create_connection(("127.0.0.1", verify.PORT))
-        s.sendall(json.dumps(request).encode() + b"\n")
+        setattr(engine, hold, True)
+        request, _, _ = sealed_request(machine, {"model": "m", "messages": []})
+        s = send_line(request)
         for _ in range(100):
             if engine.requests:
                 break
             time.sleep(0.05)
         self.assertTrue(engine.requests)
+        time.sleep(0.3)
         s.close()
         self.assertTrue(engine.dropped.wait(5), "the engine's connection was not closed")
+
+    def test_a_caller_leaving_stops_an_answer_not_yet_started(self):
+        self.leave_once_asked("hold")
+
+    def test_a_caller_leaving_stops_an_answer_stalled_after_its_headers(self):
+        self.leave_once_asked("stall")
 
 class Settings(unittest.TestCase):
     def test_both_ranks_run_without_drafts(self):

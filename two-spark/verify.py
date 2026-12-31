@@ -6,7 +6,7 @@ record names.
   verify.py [--ref DIR] run HOST "prompt" n  check, then talk to it encrypted
   verify.py status HOST                      why the head is not serving yet (not authenticated)
 The head's service imports this file to check the second machine."""
-import base64, datetime, fnmatch, hashlib, hmac, json, os, socket, struct, sys
+import base64, collections, contextlib, datetime, fnmatch, hashlib, hmac, json, os, socket, struct, sys
 from cryptography import x509
 from cryptography.hazmat.primitives import hashes
 from cryptography.hazmat.primitives.asymmetric import ec, padding
@@ -32,10 +32,17 @@ class Refused(Exception):
 def refuse(why):
     raise Refused(why)
 
-def call(host, req, timeout=600):
+@contextlib.contextmanager
+def exchange(host, req, timeout=600):
+    """Sends one request line to the service and gives its reply lines."""
     with socket.create_connection((host, PORT), timeout=timeout) as s:
         s.sendall(json.dumps(req).encode() + b"\n")
-        reply = json.loads(s.makefile("rb").readline())
+        with s.makefile("rb") as replies:
+            yield replies
+
+def call(host, req, timeout=600):
+    with exchange(host, req, timeout) as replies:
+        reply = json.loads(replies.readline())
     if "error" in reply:
         refuse("server error " + reply["error"])
     return reply
@@ -181,8 +188,10 @@ def evidence(host, refs):
     pcrs = check_quote(ak, reply, nonce)
     return reply, chip, pcrs
 
+AttestedBoot = collections.namedtuple("AttestedBoot", "service_key signing_key chip pcrs entries")
+
 def attest(host, refs):
-    """(service key, signing key, chip id, PCRs, log entries) of a machine that answered a fresh challenge."""
+    """What a machine that answered a fresh challenge showed."""
     reply, chip, pcrs = evidence(host, refs)
     entries = check_log(reply["imaLog"], pcrs)
     pub, signing = bytes.fromhex(reply["serviceKey"]), bytes.fromhex(reply["signingKey"])
@@ -190,7 +199,7 @@ def attest(host, refs):
     e2e.public_key(signing)
     if pcrs["15"] != sha(bytes(32) + sha(pub + signing)).hex():
         refuse("these are not the keys recorded at boot")
-    return pub, signing, chip, pcrs, entries
+    return AttestedBoot(pub, signing, chip, pcrs, entries)
 
 def boot_of(pcrs):
     return {i: pcrs[i] for i in ("0", "2", "4", "7", "8", "9", "14")}
@@ -235,9 +244,8 @@ def ask(host, pub, prompt, limit):
     body = {"model": "sealed", "messages": [{"role": "user", "content": prompt}], "max_tokens": limit}
     sealed, bases = e2e.seal_request(body, [(worker, pub)])
     status, data = None, b""
-    with socket.create_connection((host, PORT), timeout=600) as s:
-        s.sendall(json.dumps({"op": "e2e", "worker": worker, "key": pub.hex(), "body": b64(sealed)}).encode() + b"\n")
-        for line in s.makefile("rb"):
+    with exchange(host, {"op": "e2e", "worker": worker, "key": pub.hex(), "body": b64(sealed)}) as replies:
+        for line in replies:
             reply = json.loads(line)
             if "error" in reply:
                 refuse("server error " + reply["error"])
@@ -261,7 +269,8 @@ def main():
     if mode not in ("enroll", "run"):
         refuse("unknown mode " + mode)
     refs = load_refs(folder)
-    pub, _, chip, pcrs, entries = attest(host, refs)
+    boot = attest(host, refs)
+    pub, chip, pcrs, entries = boot.service_key, boot.chip, boot.pcrs, boot.entries
     if mode == "enroll":
         if pcrs["12"] == "0" * 64:
             refuse("programs were not recorded: the IMA policy was not loaded")

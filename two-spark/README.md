@@ -37,7 +37,7 @@ give them the real secret or any buyer data. Put port 8898 on the direct link on
 
 The pool connection, wallet and payments are all outside the measured boot.
 
-Each answer carries `antseed_usage_receipt`, in the clear: the input, cached input and output tokens, signed over
+An answer that reports nonzero input or output tokens carries `antseed_usage_receipt`, in the clear: the input, cached input and output tokens, signed over
 the worker, the payment channel, the request's ciphertext, the answer's ciphertext and the HTTP status. The
 buyer checks it before paying, and the worker before counting what it is owed.
 
@@ -173,7 +173,8 @@ Override, PXE, from a machine serving a `grub.cfg` that boots the installed kern
 or a USB rescue stick. Afterwards put the disk first again with `efibootmgr -o`. `sealed.off` changes the
 boot record, so checks refuse. What can break a working enforcing boot: a package update that adds a
 shortcut into a changing folder, or breaks Python, `cryptography` or the TPM tools. Stop automatic
-updates, or remove `/etc/sealed-enforce` and rebuild the initrd before updating.
+updates. To update a PAM package, removing `/etc/sealed-enforce` is not enough, since a non-enforcing sealed
+boot still covers `/etc/pam.d/sshd` and `login`: boot with `sealed.off`, or uninstall and reboot, first.
 
 ## Undo
 

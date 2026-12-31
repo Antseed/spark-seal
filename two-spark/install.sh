@@ -16,6 +16,9 @@ fi
 if [[ $role == head ]]; then
     # The maker's root, and a record of the second machine that names its TPM chip: checked before anything changes.
     [ -s ref/root.cer ] || { echo "missing ref/root.cer: the TPM maker's root certificate (README.md)" >&2; exit 1; }
+    # The head gets ref/root.cer, so the check below must not pass on another one beside the record.
+    [ ! -e ref-second/root.cer ] || cmp -s ref-second/root.cer ref/root.cer \
+        || { echo "ref-second/root.cer differs from ref/root.cer, the only root the head gets: remove it" >&2; exit 1; }
     python3 -B -c 'import sys; sys.path.insert(0, "."); import verify; sys.exit(0 if verify.load_refs("ref-second")["good"] else 1)' \
         || { echo "ref-second/good-boot.json is not a record of the second machine: enroll it again (README.md)" >&2; exit 1; }
 fi
@@ -44,6 +47,8 @@ fi
 # No policy before this one: uninstall.sh may remove it. Anything else it leaves alone.
 [ -e /etc/ima/ima-policy ] || sudo touch /etc/ima/ima-policy.created-by-sealed
 sudo install -m 644 ima-policy /etc/ima/ima-policy
+# What was installed: uninstall.sh changes only a policy that is still this one.
+sha256sum ima-policy | cut -d' ' -f1 | sudo tee /etc/ima/ima-policy.sealed-sha256 >/dev/null
 # The service starts from the initrd, not from the system disk.
 sudo systemctl disable sealed.service 2>/dev/null || true
 sudo rm -f /etc/systemd/system/sealed.service
