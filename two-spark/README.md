@@ -38,16 +38,22 @@ The pool connection, wallet and payments are all outside the measured boot. Free
 
 ## Serving a Colony pool
 
-The Antseed worker relays; it holds no decryption key. Run it on **another machine** that reaches the head:
+The Antseed worker relays; it holds no decryption key. Run it on **another machine**. It takes the service only
+at an address on its own machine, because it certifies whatever key the service answers, so tunnel to the head:
 
 ```bash
-antseed-pool-worker --pool "$(cat ~/.spark-pool-url)" --sealed-service <head>:8898 \
+ssh -N -L 8898:127.0.0.1:8898 <user>@<head> &
+antseed-pool-worker --pool "$(cat ~/.spark-pool-url)" --sealed-service 127.0.0.1:8898 \
   --services deepseek-v4.1-flash --concurrency 4 \
   --models deepseek-v4.1-flash=Mia-AiLab/DeepSeek-V4.1-Flash-1214-EXL3-v3-2.9bpw@<revision>
 ```
 
 (`--sealed-service` needs an Antseed release that has it.) A worker on the head itself would add Node and its
 native modules to the program log, so they would have to be part of the record.
+
+The tunnel keeps out whoever is on the network between the two machines. It does not stop another program on
+either machine, or whoever administers the head, from answering with a key of its own: only the TPM evidence
+says a key is the sealed one.
 
 The service on port 8898 takes JSON lines, one request per connection:
 
