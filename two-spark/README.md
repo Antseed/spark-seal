@@ -37,7 +37,8 @@ give them the real secret or any buyer data. Put port 8898 on the direct link on
 
 The pool connection, wallet and payments are all outside the measured boot.
 
-An answer that reports nonzero input or output tokens carries `antseed_usage_receipt`, in the clear: the input, cached input and output tokens, signed over
+Every answer carries `antseed_usage_receipt`, in the clear: the input, cached input and output tokens (all 0 when the
+engine reported no usage), signed over
 the worker, the payment channel, the request's ciphertext, the answer's ciphertext and the HTTP status. The
 buyer checks it before paying, and the worker before counting what it is owed.
 

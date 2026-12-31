@@ -291,6 +291,12 @@ class Receipts(unittest.TestCase):
                                                       "answer": answer.hexdigest(), "status": 200},
                                             e2e.point(machine.server.signing).hex()), "7,0,2")
 
+    def test_signs_zero_counts_for_an_answer_with_no_usage(self):
+        base, signing = e2e.os.urandom(32), e2e.generate_key()
+        sealer = e2e.ResponseSealer(base, WORKER, receipt=(signing, e2e.ZERO_CHANNEL, "0" * 64))
+        receipt = json.loads(sealer.seal_body(b'{"choices":[]}', 200))["antseed_usage_receipt"]
+        self.assertEqual((receipt["inputTokens"], receipt["cachedInputTokens"], receipt["outputTokens"]), (0, 0, 0))
+
     def test_signs_a_buffered_answer(self):
         self.check(False)
 

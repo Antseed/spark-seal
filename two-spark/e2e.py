@@ -146,7 +146,7 @@ class ResponseSealer:
         self.seq, self.buffer = 0, ""
         self.decoder = codecs.getincrementaldecoder("utf-8")("replace")
         self.receipt, self.answer = receipt, hashlib.sha256(salt)
-        self.counts, self.reported = [0, 0, 0], False
+        self.counts = [0, 0, 0]  # stay 0 when the engine reports no usage
         self.complete = False  # a whole `data: [DONE]` event was sealed: the engine finished its stream
 
     def _sealed(self, seq, aad, plaintext):
@@ -160,13 +160,12 @@ class ResponseSealer:
         total, cached, output = counts_of(usage)
         if total <= 0 and output <= 0:
             return
-        self.reported = True
         if total > 0 and total >= self.counts[0]:
             self.counts[0], self.counts[1] = total, cached
         self.counts[2] = max(self.counts[2], output)
 
     def _receipt(self, status):
-        if not self.receipt or not self.reported:
+        if not self.receipt:
             return {}
         signing, channel, request = self.receipt
         message = receipt_message(self.worker, channel, request, self.answer.hexdigest(), status, self.counts)
