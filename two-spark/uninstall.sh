@@ -9,17 +9,19 @@ sudo rm -rf /usr/local/lib/sealed
 sudo rm -f /etc/ld.so.conf.d/sealed-tp2.conf
 sudo ldconfig
 # Restore the policy that was there, or remove the one install.sh created, but only while the policy in place is
-# still the one it installed. With nothing on record (a second run, say) the policy stays.
+# known to be the one it installed. Otherwise everything stays for you to sort out, however often this runs.
 ours=$(cat /etc/ima/ima-policy.sealed-sha256 2>/dev/null || true)
 now=$(sha256sum /etc/ima/ima-policy 2>/dev/null | cut -d' ' -f1 || true)
-if [ -n "$ours" ] && [ -n "$now" ] && [ "$now" != "$ours" ]; then
-    echo "/etc/ima/ima-policy was changed after the install: left as it is (any earlier one is ima-policy.before-sealed)" >&2
-elif [ -e /etc/ima/ima-policy.before-sealed ]; then
-    sudo mv /etc/ima/ima-policy.before-sealed /etc/ima/ima-policy
-elif [ -n "$ours" ] && [ -e /etc/ima/ima-policy.created-by-sealed ]; then
-    sudo rm -f /etc/ima/ima-policy
+if [ -n "$ours" ] && [ "$now" = "$ours" ]; then
+    if [ -e /etc/ima/ima-policy.before-sealed ]; then
+        sudo mv /etc/ima/ima-policy.before-sealed /etc/ima/ima-policy
+    elif [ -e /etc/ima/ima-policy.created-by-sealed ]; then
+        sudo rm -f /etc/ima/ima-policy
+    fi
+    sudo rm -f /etc/ima/ima-policy.sealed-sha256 /etc/ima/ima-policy.created-by-sealed
+elif [ -e /etc/ima/ima-policy.before-sealed ] || [ -e /etc/ima/ima-policy.created-by-sealed ]; then
+    echo "/etc/ima/ima-policy is not the one install.sh wrote: left as it is (any earlier one is ima-policy.before-sealed)" >&2
 fi
-sudo rm -f /etc/ima/ima-policy.sealed-sha256 /etc/ima/ima-policy.created-by-sealed
 # The kernel line added under "Before you start" (program recording and the BPF security hooks).
 sudo rm -f /etc/default/grub.d/zz-ima.cfg
 sudo update-grub

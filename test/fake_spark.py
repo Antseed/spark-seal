@@ -1,7 +1,7 @@
 """A software stand-in for a sealed Spark: the real two-spark/server.py with its TPM, program log and engine
 replaced, and a test CA in place of the chip maker's. For tests only; every value in it is made up.
   python3 test/fake_spark.py PORT    serve until killed, printing where the test root and record are"""
-import datetime, hashlib, http.client, http.server, importlib.util, json, os, struct, sys, tempfile, threading
+import datetime, hashlib, hmac, http.client, http.server, importlib.util, json, os, struct, sys, tempfile, threading
 
 SPARK = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "two-spark")
 sys.path.insert(0, SPARK)
@@ -113,15 +113,18 @@ class Machine:
         length = int.from_bytes(blob[8:10], "big")
         wrapped = blob[12 + length :]
         sealed = blob[10 : 10 + length]
-        encrypted = sealed[2 + int.from_bytes(sealed[:2], "big") :]
+        integrity = sealed[2 : 2 + int.from_bytes(sealed[:2], "big")]
+        encrypted = sealed[2 + len(integrity) :]
         seed = self.ek.decrypt(wrapped, padding.OAEP(mgf=padding.MGF1(hashes.SHA256()), algorithm=hashes.SHA256(), label=b"IDENTITY\0"))
         name = b"\x00\x0b" + sha(self.ak_area)
+        if not hmac.compare_digest(integrity, hmac.new(verify.kdfa(seed, b"INTEGRITY", b"", 256), encrypted + name, hashlib.sha256).digest()):
+            raise ValueError("credential integrity check failed")
         dec = Cipher(algorithms.AES(verify.kdfa(seed, b"STORAGE", name, 128)), modes.CFB(bytes(16))).decryptor()
         plain = dec.update(encrypted) + dec.finalize()
         return plain[2 : 2 + int.from_bytes(plain[:2], "big")]
 
     def serve(self, port=0):
-        os.chdir(self.dir)  # the TPM tool files are relative; absolute paths here keep machines apart
+        # The TPM tool files are relative: each call runs in this machine's folder, which keeps machines apart.
         relative = self.tpm
         def tpm(*args):
             previous = os.getcwd()

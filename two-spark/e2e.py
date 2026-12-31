@@ -188,7 +188,9 @@ class ResponseSealer:
 
     def finish(self, status):
         self.buffer += self.decoder.decode(b"", True)
-        tail = self._event(self.buffer, status) if self.buffer.strip() else ""
+        # What is left was never ended by a blank line, so no client dispatches it: it is passed on, not counted
+        # as the engine's [DONE].
+        tail = self._event(self.buffer, status, dispatched=False) if self.buffer.strip() else ""
         self.buffer = ""
         return (tail + self._record(b"", status, True)).encode()
 
@@ -205,10 +207,10 @@ class ResponseSealer:
             out.update(self._receipt(status))
         return f"data: {compact(out)}\n\n"
 
-    def _event(self, event, status):
+    def _event(self, event, status, dispatched=True):
         out = self._record(event.encode(), status, False)
         data = event_data(event)
-        self.complete = self.complete or data == "[DONE]"
+        self.complete = self.complete or (dispatched and data == "[DONE]")
         usage = usage_of(data) if data else None
         if usage is not None:
             self._count(usage)

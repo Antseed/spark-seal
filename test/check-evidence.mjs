@@ -19,7 +19,9 @@ const call = (request) => new Promise((done, fail) => {
   socket.setEncoding('utf8');
   socket.on('data', (chunk) => { text += chunk; });
   socket.on('error', fail);
-  socket.setTimeout(30_000, () => socket.destroy(new Error(`no answer to ${request.op} in 30 s`)));
+  // The whole exchange has this long, however slowly bytes keep arriving.
+  const deadline = setTimeout(() => socket.destroy(new Error(`no answer to ${request.op} in 30 s`)), 30_000);
+  socket.on('close', () => clearTimeout(deadline));
   socket.on('end', () => {
     const reply = JSON.parse(text);
     if (reply.error) fail(new Error(`server error ${reply.error}`));

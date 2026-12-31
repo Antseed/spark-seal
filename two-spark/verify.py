@@ -235,7 +235,9 @@ def record(folder, refs, chip, pcrs, entries):
     os.makedirs(folder, exist_ok=True)
     files = set(entries) | {tuple(f) for f in (refs["good"] or {}).get("files", [])}
     with open(os.path.join(folder, "good-boot.json"), "w") as out:
-        json.dump({"chips": chips, "bootPcrs": boot_of(pcrs), "files": sorted(files), "dataPaths": list(DATA)}, out)
+        # The excused paths are chosen once: a record narrowed by hand stays narrowed, even to nothing.
+        data = (refs["good"] or {}).get("dataPaths", list(DATA))
+        json.dump({"chips": chips, "bootPcrs": boot_of(pcrs), "files": sorted(files), "dataPaths": data}, out)
     return len(files)
 
 def ask(host, pub, prompt, limit):

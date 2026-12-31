@@ -69,6 +69,9 @@ The service on port 8898 takes JSON lines, one request per connection:
 | `e2e` (head): `worker`, `key`, `check`, `body` (base64 sealed request) | `accepted`; `status`, `contentType`; `data` (base64 sealed bytes) lines; `end`. `error` at any point |
 | `status` | What the service is doing |
 
+A caller keeps its side of the connection open until the reply ends: closing it, even only for writing, means
+it left, and the engine's work is stopped.
+
 It cannot check the buyer's signature or payment, so it serves whoever can reach the port. That costs GPU time,
 not privacy: only the holder of a request's ephemeral key can open its answer. Keep the port off the internet.
 

@@ -6,9 +6,10 @@ sys.path.insert(0, HERE)
 import fake_spark
 from fake_spark import Machine, Maker, start_head, verify
 import e2e
+from cryptography.exceptions import InvalidSignature
 
 warnings.simplefilter("ignore", ResourceWarning)  # short-lived reads of the fake machine's files
-REPO = os.environ.get("ANTSEED_REPO")
+REPO = os.environ.get("ANTSEED_REPO") and os.path.abspath(os.environ["ANTSEED_REPO"])
 maker = Maker()
 
 def antseed_counts(receipt, bound, signing_key):
@@ -108,6 +109,22 @@ def records(data, stream):
     if not stream:
         return [json.loads(data)]
     return [json.loads(line[6:]) for line in data.decode().split("\n") if line.startswith("data: ")]
+
+class Records(unittest.TestCase):
+    def test_enrolling_again_keeps_the_excused_paths_as_they_are(self):
+        serving_head(self)
+        folder = enroll()
+        path = os.path.join(folder, "good-boot.json")
+        for narrowed in (["/run/*"], []):
+            with open(path) as f:
+                record = json.load(f)
+            record["dataPaths"] = narrowed
+            with open(path, "w") as f:
+                json.dump(record, f)
+            _, _, chip, pcrs, entries = verify.attest("127.0.0.1", refs_of())
+            verify.record(folder, refs_of(folder), chip, pcrs, entries)
+            with open(path) as f:
+                self.assertEqual(json.load(f)["dataPaths"], narrowed)
 
 class Requests(unittest.TestCase):
     def test_answers_sealed_and_forwards_only_what_a_buyer_may_set(self):
@@ -215,25 +232,38 @@ class TwoMachines(unittest.TestCase):
         with self.assertRaisesRegex(verify.Refused, "another TPM chip"):
             verify.record(folder, refs_of(folder), chip, pcrs, entries)
 
+CHANNEL = "0x" + "cd" * 32
+
 class Receipts(unittest.TestCase):
     """What an answer used, signed by the key measured beside the service key."""
     def check(self, stream):
         machine, _ = serving_head(self)
-        _, data, _, sent = ask(machine, {"model": "m", "messages": [], "stream": stream})
+        request, sealed, _ = sealed_request(machine, {"model": "m", "messages": [], "stream": stream})
+        outer = json.loads(sealed)
+        outer["antseed_e2e"]["channel"] = CHANNEL  # a paid request's; the service does not check the signature
+        request["body"] = e2e.b64(json.dumps(outer).encode())
+        digest = fake_spark.hashlib.sha256(e2e.un(outer["antseed_e2e"]["ct"])).hexdigest()
+        with send_line(request) as s:
+            data = b"".join(e2e.un(json.loads(line).get("data", "")) for line in s.makefile("rb"))
         parsed = records(data, stream)
         receipt = next(p["antseed_usage_receipt"] for p in parsed if "antseed_usage_receipt" in p)
-        sealed = [p["antseed_e2e"] for p in parsed if "antseed_e2e" in p]
-        answer = fake_spark.hashlib.sha256(e2e.un(sealed[0]["salt"]))
-        for envelope in sealed:
+        envelopes = [p["antseed_e2e"] for p in parsed if "antseed_e2e" in p]
+        answer = fake_spark.hashlib.sha256(e2e.un(envelopes[0]["salt"]))
+        for envelope in envelopes:
             answer.update(e2e.un(envelope["ct"]))
         counts = (receipt["inputTokens"], receipt["cachedInputTokens"], receipt["outputTokens"])
         self.assertEqual(counts, (7, 0, 2))
-        channel, request = e2e.request_context(sent)
-        message = e2e.receipt_message(WORKER, channel, request, answer.hexdigest(), 200, counts)
-        machine.server.signing.public_key().verify(e2e.un(receipt["signature"]), message.encode(),
-                                                   e2e.ec.ECDSA(fake_spark.hashes.SHA256()))
+        public = machine.server.signing.public_key()
+
+        def verify_for(channel, request_digest):
+            message = e2e.receipt_message(WORKER, channel, request_digest, answer.hexdigest(), 200, counts)
+            public.verify(e2e.un(receipt["signature"]), message.encode(), e2e.ec.ECDSA(fake_spark.hashes.SHA256()))
+        verify_for(CHANNEL, digest)
+        for wrong in ((e2e.ZERO_CHANNEL, digest), (CHANNEL, "0" * 64)):
+            with self.assertRaises(InvalidSignature):
+                verify_for(*wrong)
         if REPO:
-            self.assertEqual(antseed_counts(receipt, {"worker": WORKER, "channel": channel, "request": request,
+            self.assertEqual(antseed_counts(receipt, {"worker": WORKER, "channel": CHANNEL, "request": digest,
                                                       "answer": answer.hexdigest(), "status": 200},
                                             e2e.point(machine.server.signing).hex()), "7,0,2")
 
@@ -251,7 +281,7 @@ class BrokenOff(unittest.TestCase):
 
     def test_a_stream_without_its_done_event_is_never_marked_whole(self):
         # Cut off before it, or ending in a longer event that only has a line reading [DONE].
-        for tail in ("", "data: [DONE]\ndata: and more\n\n"):
+        for tail in ("", "data: [DONE]\ndata: and more\n\n", "data: [DONE]\n"):
             machine, engine = serving_head(self)
             engine.tail = tail
             replies, data, _, _ = ask(machine, {"model": "m", "messages": [], "stream": True})
@@ -265,18 +295,27 @@ class BrokenOff(unittest.TestCase):
 
     def test_a_caller_that_left_before_the_engine_was_asked_costs_nothing(self):
         machine, engine = serving_head(self)
-        asked, release = threading.Event(), threading.Event()
+        asked, release, finished, tries = threading.Event(), threading.Event(), threading.Event(), []
+        connect, handled = machine.server.EngineConnection, machine.server.answer
 
         def paused():
             asked.set()
             release.wait(10)
+
+        def answer(*args):
+            try:
+                handled(*args)
+            finally:
+                finished.set()
         machine.server.check_second = paused
+        machine.server.answer = answer
+        machine.server.EngineConnection = lambda *args, **kwargs: tries.append(1) or connect(*args, **kwargs)
         request, _, _ = sealed_request(machine, {"model": "m", "messages": []})
         s = send_line(request)
         self.assertTrue(asked.wait(10))
         s.close()
         release.set()  # at once: before the watcher need have looked
-        time.sleep(0.5)
+        self.assertTrue(finished.wait(10))
         self.assertEqual(engine.requests, [])
 
     def leave_once_asked(self, hold):
