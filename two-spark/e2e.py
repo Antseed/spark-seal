@@ -213,7 +213,7 @@ class ResponseSealer:
         out = self._record(event.encode(), status, False)
         data = event_data(event)
         self.complete = self.complete or (dispatched and data == "[DONE]")
-        usage = usage_of(data) if data else None
+        usage = usage_of(data) if data and dispatched else None  # only an event a client would see is counted
         if usage is not None:
             self._count(usage)
             out += f"data: {compact({'choices': [], 'usage': usage})}\n\n"

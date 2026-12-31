@@ -1,6 +1,6 @@
 """server.py and verify.py end to end on a software TPM (fake_spark.py). With ANTSEED_REPO set to a built
 Antseed checkout, the same evidence is also judged by @antseed/node's verifyPlatformEvidence."""
-import json, os, resource, socket, subprocess, sys, tempfile, threading, time, types, unittest, warnings
+import fcntl, json, os, resource, socket, subprocess, sys, tempfile, threading, time, types, unittest, warnings
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
 import fake_spark
@@ -103,8 +103,8 @@ def send_line(request):
 
 def ask(machine, body, check=False, key=None):
     request, sealed, bases = sealed_request(machine, body, check, key)
-    with send_line(request) as s:
-        replies = [json.loads(line) for line in s.makefile("rb")]
+    with verify.exchange("127.0.0.1", request, timeout=15) as lines:
+        replies = [json.loads(line) for line in lines]
     return replies, b"".join(e2e.un(r.get("data", "")) for r in replies), bases, sealed
 
 def records(data, stream):
@@ -267,8 +267,8 @@ class Receipts(unittest.TestCase):
         outer["antseed_e2e"]["channel"] = CHANNEL  # a paid request's; the service does not check the signature
         request["body"] = e2e.b64(json.dumps(outer).encode())
         digest = fake_spark.hashlib.sha256(e2e.un(outer["antseed_e2e"]["ct"])).hexdigest()
-        with send_line(request) as s:
-            data = b"".join(e2e.un(json.loads(line).get("data", "")) for line in s.makefile("rb"))
+        with verify.exchange("127.0.0.1", request, timeout=15) as lines:
+            data = b"".join(e2e.un(json.loads(line).get("data", "")) for line in lines)
         parsed = records(data, stream)
         receipt = next(p["antseed_usage_receipt"] for p in parsed if "antseed_usage_receipt" in p)
         envelopes = [p["antseed_e2e"] for p in parsed if "antseed_e2e" in p]
@@ -362,15 +362,17 @@ class BrokenOff(unittest.TestCase):
 
     def test_watches_a_caller_on_a_descriptor_select_cannot(self):
         soft, hard = resource.getrlimit(resource.RLIMIT_NOFILE)
-        if soft <= 1500:
-            resource.setrlimit(resource.RLIMIT_NOFILE, (2048, hard))
+        if hard != resource.RLIM_INFINITY and hard <= 1100:
+            self.skipTest("this runner cannot open a descriptor above 1023")
+        if soft <= 1100:
+            resource.setrlimit(resource.RLIMIT_NOFILE, (1200, hard))
             self.addCleanup(resource.setrlimit, resource.RLIMIT_NOFILE, (soft, hard))
         closed = fake_spark.load_server().closed
         one, other = socket.socketpair()
         self.addCleanup(other.close)
         self.addCleanup(one.close)
-        os.dup2(one.fileno(), 1500)
-        with socket.socket(fileno=1500) as high:
+        with socket.socket(fileno=fcntl.fcntl(one.fileno(), fcntl.F_DUPFD, 1024)) as high:  # a free one
+            self.assertGreater(high.fileno(), 1023)
             self.assertFalse(closed(high))
             other.close()
             self.assertTrue(closed(high))
@@ -382,6 +384,25 @@ class BrokenOff(unittest.TestCase):
             with socket.create_connection(("127.0.0.1", verify.PORT), timeout=30) as s:
                 s.sendall((b'{"op":"' + b"x" * size)[: size - 1] + b"\n")
                 self.assertEqual(json.loads(s.makefile("rb").readline()), {"error": error})
+        self.assertEqual(engine.requests, [])
+
+    def test_usage_in_an_event_the_engine_never_ended_is_not_counted(self):
+        machine, engine = serving_head(self)
+        engine.tail = 'data: [DONE]\n\ndata: {"usage": {"prompt_tokens": 900, "completion_tokens": 900}}\n'
+        replies, data, _, _ = ask(machine, {"model": "m", "messages": [], "stream": True})
+        self.assertEqual(replies[-1], {"end": True})
+        receipt = next(p["antseed_usage_receipt"] for p in records(data, True) if "antseed_usage_receipt" in p)
+        self.assertEqual((receipt["inputTokens"], receipt["outputTokens"]), (7, 2))
+
+    def test_takes_the_largest_sealed_request_a_pool_can_relay_and_no_larger(self):
+        machine, engine = serving_head(self)
+        limit = machine.server.MAX_BODY_BYTES
+        self.assertEqual(limit, 16 * 1024 * 1024)
+        request, _, _ = sealed_request(machine, {"model": "m", "messages": []})
+        for size, error in ((limit, "JSONDecodeError"), (limit + 1, "request_too_large")):
+            request["body"] = e2e.b64(b"x" * size)  # at the limit it is read, and is no envelope
+            with verify.exchange("127.0.0.1", request, timeout=30) as lines:
+                self.assertEqual(json.loads(next(lines)), {"error": error})
         self.assertEqual(engine.requests, [])
 
     def test_a_stream_cut_short_of_its_declared_length_is_never_marked_whole(self):

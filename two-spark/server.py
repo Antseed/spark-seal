@@ -28,8 +28,9 @@ FORWARDED = ("messages", "stream", "temperature", "top_p", "top_k", "min_p", "st
 DEFAULT_MAX_TOKENS, MAX_TOKENS = 8192, 32768
 CHECK_MAX_TOKENS, MAX_CHECK_BYTES = 16, 8 * 1024
 MAX_BUFFERED_BYTES = 11 * 1024 * 1024  # sealed it stays under the pool's 15 MiB
-# One request line: the sealed request in base64. A pool relays it to a worker in a frame of at most 16 MiB.
-MAX_LINE_BYTES = 16 * 1024 * 1024 + 64 * 1024
+# A pool's frame to a worker is at most 16 MiB, so no sealed request is larger. Its line here carries it in base64.
+MAX_BODY_BYTES = 16 * 1024 * 1024
+MAX_LINE_BYTES = 4 * ((MAX_BODY_BYTES + 2) // 3) + 64 * 1024
 ADDRESS = re.compile(r"0x[0-9a-fA-F]{40}")
 SETTINGS = {}  # engine.json, read by main()
 ROLE = PEER = key = pub = signing = signing_pub = None
@@ -277,12 +278,16 @@ def answer(req, send, sock=None):
     used. The caller sees only ciphertext (and the token usage, which Antseed's envelope leaves in the clear)."""
     if not serving.is_set():
         raise RuntimeError("not serving")
-    if req["key"] != e2e.point(key).hex():
+    if req["key"] != pub.hex():
         send({"error": "key_changed"})
         return
     if not ADDRESS.fullmatch(req["worker"]):
         raise ValueError("bad worker address")
-    sealed = json.loads(base64.b64decode(req["body"]))
+    body_bytes = base64.b64decode(req["body"])
+    if len(body_bytes) > MAX_BODY_BYTES:
+        send({"error": "request_too_large"})
+        return
+    sealed = json.loads(body_bytes)
     inner, length, base = e2e.open_request(sealed, req["worker"], key)
     body = engine_body(inner, length, req.get("check") is True)
     send({"accepted": True})
@@ -301,6 +306,34 @@ def answer(req, send, sock=None):
     finally:
         caller.done.set()
 
+def send_stream(response, sealer, send, caller):
+    code = response.status
+    send({"status": code, "contentType": "text/event-stream"})
+    while chunk := response.read1(65536):
+        caller.check()
+        if part := sealer.push(chunk, code):
+            send({"data": b64(part)})
+    caller.check()
+    tail = sealer.finish(code)
+    # The end record says the answer is whole. An engine that broke off never sent its [DONE] event, or
+    # closed with bytes it declared still to come.
+    if not sealer.complete or response.length:
+        raise ValueError("the engine's stream broke off")
+    send({"data": b64(tail)})
+
+def send_buffered(response, sealer, send, caller):
+    code = response.status
+    plain = response.read(MAX_BUFFERED_BYTES + 1)
+    caller.check()
+    if len(plain) > MAX_BUFFERED_BYTES:
+        raise ValueError("answer too large: ask for a stream")
+    if response.length:  # fewer bytes than the engine declared
+        raise ValueError("the engine's answer broke off")
+    if code < 400:
+        json.loads(plain)  # an answer with no declared length is whole only if it parses
+    send({"status": code, "contentType": "application/json"})
+    send({"data": b64(sealer.seal_body(plain, code))})
+
 def run_engine(body, sealer, send, caller):
     connection = EngineConnection("localhost", timeout=600)
     try:
@@ -309,31 +342,8 @@ def run_engine(body, sealer, send, caller):
         caller.check()  # nothing reaches the engine for a caller that already left
         connection.request("POST", "/v1/chat/completions", json.dumps(body), {"Content-Type": "application/json"})
         response = connection.getresponse()
-        code = response.status
-        if "text/event-stream" in (response.getheader("Content-Type") or ""):
-            send({"status": code, "contentType": "text/event-stream"})
-            while chunk := response.read1(65536):
-                caller.check()
-                if part := sealer.push(chunk, code):
-                    send({"data": b64(part)})
-            caller.check()
-            tail = sealer.finish(code)
-            # The end record says the answer is whole. An engine that broke off never sent its [DONE] event, or
-            # closed with bytes it declared still to come.
-            if not sealer.complete or response.length:
-                raise ValueError("the engine's stream broke off")
-            send({"data": b64(tail)})
-        else:
-            plain = response.read(MAX_BUFFERED_BYTES + 1)
-            caller.check()
-            if len(plain) > MAX_BUFFERED_BYTES:
-                raise ValueError("answer too large: ask for a stream")
-            if response.length:  # fewer bytes than the engine declared
-                raise ValueError("the engine's answer broke off")
-            if code < 400:
-                json.loads(plain)  # an answer with no declared length is whole only if it parses
-            send({"status": code, "contentType": "application/json"})
-            send({"data": b64(sealer.seal_body(plain, code))})
+        streams = "text/event-stream" in (response.getheader("Content-Type") or "")
+        (send_stream if streams else send_buffered)(response, sealer, send, caller)
         send({"end": True})
     except (OSError, http.client.HTTPException):
         caller.check()

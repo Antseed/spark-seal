@@ -254,10 +254,10 @@ def ask(host, pub, prompt, limit):
             status = reply.get("status", status)
             data += un(reply.get("data", ""))
             if reply.get("end"):
-                answer = json.loads(e2e.open_body(data, status, bases))
+                plain = e2e.open_body(data, status, bases)
                 if status != 200:
-                    refuse(f"the engine refused the request ({status})")
-                return answer["choices"][0]["message"]["content"]
+                    refuse(f"the engine refused the request ({status})")  # its error need not be JSON
+                return json.loads(plain)["choices"][0]["message"]["content"]
     refuse("the answer was cut off")
 
 def main():
@@ -272,7 +272,7 @@ def main():
         refuse("unknown mode " + mode)
     refs = load_refs(folder)
     boot = attest(host, refs)
-    pub, chip, pcrs, entries = boot.service_key, boot.chip, boot.pcrs, boot.entries
+    chip, pcrs, entries = boot.chip, boot.pcrs, boot.entries
     if mode == "enroll":
         if pcrs["12"] == "0" * 64:
             refuse("programs were not recorded: the IMA policy was not loaded")
@@ -280,7 +280,7 @@ def main():
         return
     judge(chip, pcrs, entries, refs)
     print(f"VERIFIED: real TPM, expected boot, {len(entries)} log entries all expected, keys recorded at boot")
-    print(ask(host, pub, args[2] if len(args) > 2 else "Say hello in one sentence.", int(args[3]) if len(args) > 3 else 300))
+    print(ask(host, boot.service_key, args[2] if len(args) > 2 else "Say hello in one sentence.", int(args[3]) if len(args) > 3 else 300))
 
 if __name__ == "__main__":
     try:

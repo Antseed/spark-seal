@@ -153,12 +153,15 @@ sudo touch /etc/sealed-enforce && sudo update-initramfs -u && sudo update-grub &
    the names, run the `enroll S` command of step 3 again (it adds to the record), then repeat 4 to 6.
    Expect two or three rounds. A stop always needs both machines rebooted.
 8. **H:** once `serving`, enforce. Reboot S too. Wait for `serving`.
-9. **L:** `rm -f ref/good-boot.json; python3 verify.py enroll H`.
-10. **L:** `python3 verify.py run H "prompt" 300`. If it refuses files read while serving the first
+9. **Worker machine:** open the SSH tunnel to H ([below](#serving-a-colony-pool)) and leave it open. A login
+   adds what it reads and runs to H's program log, so it has to be there before H is recorded.
+10. **L:** `rm -f ref/good-boot.json; python3 verify.py enroll H`.
+11. **L:** `python3 verify.py run H "prompt" 300`. If it refuses files read while serving the first
     request, look at them, enroll again, rerun.
-11. **L:** `node ../test/check-evidence.mjs H ref/good-boot.json <built antseed checkout>` must say `VERIFIED`:
+12. **L:** `node ../test/check-evidence.mjs H ref/good-boot.json <built antseed checkout>` must say `VERIFIED`:
     the same check an Antseed buyer's code runs.
-12. **Worker machine:** start the worker (above).
+13. **Worker machine:** start the worker on that tunnel. If the tunnel drops, open it again the same way and run
+    step 11 once more: a repeated login reads nothing new, and the check says so if it did.
 
 `good-boot.json` is `@antseed/node`'s reference: `{chips, bootPcrs, files: [[path, digest, executed]], dataPaths}`.
 `enroll` adds to the file; delete it to start over. Log in to a Spark after recording and what you run is new:
@@ -182,8 +185,10 @@ boot still covers `/etc/pam.d/sshd` and `login`: boot with `sealed.off`, or unin
 ## Undo
 
 - Stop enforcing, keep the service: `sudo rm /etc/sealed-enforce && sudo update-initramfs -u && sudo reboot`.
-- Remove everything: `./uninstall.sh && sudo reboot`. It drops the initrd parts for every kernel, the
-  installed files, the IMA policy and the kernel line. `/opt/sealed-tp2` and the models stay.
+- Remove everything: run `./uninstall.sh`. It drops the initrd parts for every kernel and the installed files.
+  If the IMA policy in place is still the one `install.sh` wrote, it restores the earlier one or removes it.
+  The kernel line is yours: take the sealed settings out by hand, run `sudo update-grub`, then reboot.
+  `/opt/sealed-tp2` and the models stay.
 - A boot that loops: rescue with `sealed.off` (above), then either of these.
 
 ## Limits

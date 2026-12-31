@@ -23,7 +23,13 @@ const call = (request) => new Promise((done, fail) => {
   const deadline = setTimeout(() => socket.destroy(new Error(`no answer to ${request.op} in 30 s`)), 30_000);
   socket.on('close', () => clearTimeout(deadline));
   socket.on('end', () => {
-    const reply = JSON.parse(text);
+    let reply;
+    try {
+      reply = JSON.parse(text);
+    } catch {
+      fail(new Error(`the answer to ${request.op} was cut off or is not JSON (${text.length} bytes)`));
+      return;
+    }
     if (reply.error) fail(new Error(`server error ${reply.error}`));
     else done(reply);
   });

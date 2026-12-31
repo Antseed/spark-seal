@@ -98,7 +98,7 @@ class Machine:
         elif command == "tpm2_nvread":
             return self.ek_cert
         elif command == "tpm2_activatecredential":
-            with open(opt["-i"], "rb") as f:
+            with open(self.path(opt["-i"]), "rb") as f:
                 self.write("secret", self.activate(f.read()))
         elif command == "tpm2_quote":
             selected = [int(i) for i in opt["-l"].split(":")[1].split(",")]
@@ -125,16 +125,6 @@ class Machine:
         return plain[2 : 2 + int.from_bytes(plain[:2], "big")]
 
     def serve(self, port=0):
-        # The TPM tool files are relative: each call runs in this machine's folder, which keeps machines apart.
-        relative = self.tpm
-        def tpm(*args):
-            previous = os.getcwd()
-            os.chdir(self.dir)
-            try:
-                return relative(*args)
-            finally:
-                os.chdir(previous)
-        self.server.tpm = tpm
         real_open = open
         self.server.open = lambda p, *a: real_open(p if os.path.isabs(p) else self.path(p), *a)
         self.server.make_key()
