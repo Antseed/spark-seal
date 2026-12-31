@@ -1,19 +1,23 @@
 # Sealed inference on two DGX Sparks (experimental prototype)
 
-DeepSeek-V4.1-Flash split over two Sparks. The head serves buyers; the second runs the follower rank.
+DeepSeek-V4.1-Flash split over two Sparks. The head answers requests sealed in Antseed's colony-pool envelope
+(end to end, v3); the second runs the follower rank.
 
-**Status (2026-12-30):** ran on two DGX Sparks with both enforcing: they paired on their own after a reboot and a
-client verified them and got answers. It has had no outside review and has not been attacked the way the
-one-machine version was. The published copy differs slightly from what ran and has not been re-run.
-The rank secret exists only in memory: the head makes it after checking the second machine's TPM
-evidence, sends it encrypted to a key recorded at that boot, and each service hands it to its engine
-on a socket (`TF_RANK_SECRET_FILE=fd:N`), which no other process can open.
+**Status (2026-12-31):** the version of 2026-12-30 ran on two DGX Sparks with both enforcing: they paired on
+their own after a reboot and a client verified them and got answers. **This version has not run on hardware.**
+It changes the service key to P-256, speaks Antseed's envelope, and adds boot changes (below); it is tested only
+on a software TPM (`test/`). It has had no outside review.
+
+**Not private through a pool yet.** Antseed's pool and buyers do not carry or check this evidence. A pool
+buyer encrypts to whatever key the worker certified, and the worker runs on a machine the owner controls. The
+owner could certify a key of their own and read the prompts. A buyer is protected only by checking the head
+themselves (`verify.py`, or `test/check-evidence.mjs`) and confirming the pool hands them that same service key.
 
 ## What is checked
 
 | Who | Checks | Does not check |
 | --- | --- | --- |
-| Buyer | The head: certified TPM, boot (PCR 0, 2, 4, 7, 8, 9, 14), every program run and file root read, key in PCR 15. That covers the head's code, engine settings and its record of the second machine. | The second machine directly. It relies on the head's measured code. |
+| Buyer | The head: certified TPM, boot (PCR 0, 2, 4, 7, 8, 9, 14), every program run and file root read, no measurement violations, key in PCR 15. That covers the head's code, engine settings and its record of the second machine. | The second machine directly. It relies on the head's measured code. |
 | Head | The second, the same way, against the record of it in the head's initrd: before sending the secret, again before using it, again when the engine is up, and before every prompt. The key must stay the same. | |
 | Second | Only itself (its one-way locks). | **Who sent the secret.** |
 
@@ -22,10 +26,45 @@ network can send it a secret first and act as rank 0: that wastes the boot (the 
 until a reboot), runs the GPU for them, and exposes the follower's input parsing to them. It cannot
 give them the real secret or any buyer data. Put port 8898 on the direct link only if you can.
 
+## Keys: what is inside and what is not
+
+| Key | Where | Why |
+| --- | --- | --- |
+| Service key, P-256, decrypts requests and answers | Inside: memory only, new each boot, hash in PCR 15 | It is what the evidence vouches for. |
+| TPM attestation key, ECDSA P-256 | In the TPM | Signs the quote. |
+| Worker key (secp256k1): pool identity, signs the key certificate, receives earnings | **Outside**, with the Antseed worker | Inside it would be new every boot (a new worker each time, earnings left behind) or saved on a disk root can read. The certificate only says which worker claims a key; trust in the key comes from the TPM evidence. |
+
+The pool connection, wallet and payments are all outside the measured boot. Free requests only, for now.
+
+## Serving a Colony pool
+
+The Antseed worker relays; it holds no decryption key. Run it on **another machine** that reaches the head:
+
+```bash
+antseed-pool-worker --pool "$(cat ~/.spark-pool-url)" --sealed-service <head>:8898 \
+  --services deepseek-v4.1-flash --concurrency 4 \
+  --models deepseek-v4.1-flash=Mia-AiLab/DeepSeek-V4.1-Flash-1214-EXL3-v3-2.9bpw@<revision>
+```
+
+(`--sealed-service` needs an Antseed release that has it.) A worker on the head itself would add Node and its
+native modules to the program log, so they would have to be part of the record.
+
+The service on port 8898 takes JSON lines, one request per connection:
+
+| `op` | Reply |
+| --- | --- |
+| `identity`, `attest` | The `PlatformIdentity` and `PlatformEvidence` of `@antseed/node`, field for field |
+| `key` (head) | `serviceKey`, `serving` |
+| `e2e` (head): `worker`, `key`, `check`, `body` (base64 sealed request) | `accepted`; `status`, `contentType`; `data` (base64 sealed bytes) lines; `end`. `error` at any point |
+| `status` | What the service is doing |
+
+It cannot check the buyer's signature or payment, so it serves whoever can reach the port. That costs GPU time,
+not privacy: only the holder of a request's ephemeral key can open its answer. Keep the port off the internet.
+
 ## How it starts
 
 Everything the service trusts is in the **initrd**, which GRUB measures into PCR 9: `server.py`,
-`verify.py`, `seal.sh`, `guard`, `shortcuts.txt`, `ima-policy`, the engine settings, and on the head the
+`verify.py`, `e2e.py`, this machine's TPM intermediate certificate, `seal.sh`, `guard`, `shortcuts.txt`, `ima-policy`, the engine settings, and on the head the
 second machine's record and the maker's certificates. They are unpacked to `/run/sealed-code` (reads
 there are never excused) and read before anyone can log in. The unit is written to
 `/run/systemd/system.control`; an empty read-only tmpfs covers `/etc/systemd/system.control`.
@@ -36,6 +75,28 @@ is no loop: second's state → head's initrd → head's PCR 9 → the buyer's re
 With `/etc/sealed-enforce` in the initrd, sysinit *requires* the service and a failure force-reboots.
 A missing, slow or refused second machine is **not** a failure: the head's service is up before it
 looks for it, retries, and only reports. Engine crashes and memory kills do not reboot either.
+
+### What a sealed boot switches off
+
+The record must still hold hours later, and no log line may be a violation (a file open for writing while root
+read it covers neither name nor content, so the check refuses it). Nothing is excluded from measurement; the
+initrd stops the writers instead, all through `/run`, so `sealed.off` or `uninstall.sh` brings everything back.
+
+| On every sealed boot | |
+| --- | --- |
+| Masked | cron, anacron, apt timers, unattended-upgrades, dpkg backup, logrotate, man-db, motd-news, fwupd refresh, apport, snapd, the desktop (display manager), Docker and containerd, rsyslog |
+| `/run/utmp` | Points at `/dev/null`, so `who` shows nobody |
+| Login banner | `pam_motd` is taken out of the `sshd` and `login` PAM files (bind mounts) |
+
+| On an enforcing boot also | |
+| --- | --- |
+| Journal | `Storage=none`: **`journalctl` is empty.** Use `verify.py status HOST`, and `sudo dmesg` for printed lines |
+
+A sealed boot also cannot upgrade a package that replaces `/etc/pam.d/sshd` or `login`: uninstall, or boot
+with `sealed.off`, to update.
+
+This list covers the violations seen so far (motd, utmp, journal and other logs) and is untested on hardware.
+`verify.py enroll` names every file that still has one and records nothing until they are gone.
 
 ## Before you start
 
@@ -50,7 +111,9 @@ On both Sparks:
   (never written: `TF_DSV41_PREPARED_WRITE=0`).
 - Check HCA and interface names in `engine-*.json`, and `peer` in `engine-head.json`.
 - `shortcuts.txt`, identical on both machines: see "Files you create yourself".
+- `ref/leaf.cer` on each Spark: that machine's own TPM intermediate certificate (below).
 - **A way back in (below), tried on both machines.**
+- An older version installed? Its records are in an old format: delete `good-boot.json` files and start at 1.
 
 ## Bring-up, in order
 
@@ -63,9 +126,8 @@ sudo touch /etc/sealed-enforce && sudo update-initramfs -u && sudo update-grub &
 1. **S:** `./install.sh second && sudo reboot` (not enforcing). `systemctl is-active sealed` must say
    `active`; if not, `journalctl -u sealed` and fix before going on.
 2. **S:** enforce. Check `active` again.
-3. **L:** `mkdir -p ref-second && cp ref/root.cer ref-second/`, put the second's own `leaf.cer` there, then
-   `python3 verify.py --ref ref-second enroll S`.
-4. **L → H:** copy this folder, with `ref-second/`.
+3. **L:** `python3 verify.py --ref ref-second enroll S`.
+4. **L → H:** copy `ref-second/` into this folder on H.
 5. **H:** `./install.sh head && sudo reboot` (not enforcing), and reboot S. Check `active` on both.
 6. **L:** `python3 verify.py status H` until `serving` or `stopped`.
 7. The first time it stops: the follower engine read files the record lacks. **Before rebooting S**, read
@@ -75,6 +137,13 @@ sudo touch /etc/sealed-enforce && sudo update-initramfs -u && sudo update-grub &
 9. **L:** `rm -f ref/good-boot.json; python3 verify.py enroll H`.
 10. **L:** `python3 verify.py run H "prompt" 300`. If it refuses files read while serving the first
     request, look at them, enroll again, rerun.
+11. **L:** `node ../test/check-evidence.mjs H ref/good-boot.json <built antseed checkout>` must say `VERIFIED`:
+    the same check an Antseed buyer's code runs.
+12. **Worker machine:** start the worker (above).
+
+`good-boot.json` is `@antseed/node`'s reference: `{bootPcrs, files: [[path, digest, executed]], dataPaths}`.
+`enroll` adds to the file; delete it to start over. Log in to a Spark after recording and what you run is new:
+the check refuses until a reboot.
 
 Records hold only for enforcing boots. After any rebuild of S's initrd (kernel or driver update, a new
 `install.sh`): redo 1 to 9. `install.sh` always turns enforcement off, so start from the machine's step.
@@ -90,8 +159,12 @@ boot record, so checks refuse. What can break a working enforcing boot: a packag
 shortcut into a changing folder, or breaks Python, `cryptography` or the TPM tools. Stop automatic
 updates, or remove `/etc/sealed-enforce` and rebuild the initrd before updating.
 
-Stop enforcing: `sudo rm /etc/sealed-enforce && sudo update-initramfs -u && sudo reboot`. Remove: also
-delete `/etc/initramfs-tools/hooks/sealed` and `/etc/initramfs-tools/scripts/init-bottom/sealed` first.
+## Undo
+
+- Stop enforcing, keep the service: `sudo rm /etc/sealed-enforce && sudo update-initramfs -u && sudo reboot`.
+- Remove everything: `./uninstall.sh && sudo reboot`. It drops the initrd parts for every kernel, the
+  installed files, the IMA policy and the kernel line. `/opt/sealed-tp2` and the models stay.
+- A boot that loops: rescue with `sealed.off` (above), then either of these.
 
 ## Limits
 
@@ -106,5 +179,14 @@ delete `/etc/initramfs-tools/hooks/sealed` and `/etc/initramfs-tools/scripts/ini
 ## Files you create yourself
 
 - `shortcuts.txt`: run `sudo ../list-shortcuts.py` on both Sparks and put the union in this file, on both.
-- `ref/leaf.cer` (the head's) and `ref-second/leaf.cer` (the second's): each TPM certificate names its maker's
-  intermediate under "CA Issuers"; the two machines may differ. Copy `ref/root.cer` to `ref-second/`.
+- `ref/leaf.cer` on each Spark: its TPM certificate names the maker's intermediate under "CA Issuers"
+  (`sudo tpm2_nvread 0x01c00002 | openssl x509 -inform der -noout -text`); download that file (DER). The two
+  machines may differ. The service sends it with the evidence, and the checker requires it to chain to `ref/root.cer`.
+
+## Tests (no hardware)
+
+```bash
+python3 ../test/test_spark.py && python3 ../test/test_e2e.py      # needs python3-cryptography
+ANTSEED_REPO=<built checkout> python3 ../test/test_spark.py       # also judged by @antseed/node
+node ../test/check-vectors.mjs <built checkout>                   # TypeScript opens what e2e.py sealed
+```

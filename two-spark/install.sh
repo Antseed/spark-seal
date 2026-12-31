@@ -1,5 +1,5 @@
 #!/bin/bash
-# install.sh head|second. Always leaves a NON-enforcing boot; README.md says when to enforce.
+# install.sh head|second. Always leaves a NON-enforcing boot; README.md says when to enforce. Undo: uninstall.sh.
 set -e
 role=$1
 [[ $role == head || $role == second ]] || { echo "usage: install.sh head|second" >&2; exit 2; }
@@ -11,6 +11,7 @@ if [[ $role == head && ! -f ref-second/good-boot.json ]]; then
     echo "missing ref-second/: enroll the second machine first (README.md)" >&2
     exit 1
 fi
+[ -s ref/leaf.cer ] || { echo "missing ref/leaf.cer: this machine's TPM intermediate certificate (README.md)" >&2; exit 1; }
 [ -f shortcuts.txt ] || { echo "missing shortcuts.txt: see README (sudo ../list-shortcuts.py)" >&2; exit 1; }
 bash build-guard.sh
 lib=/usr/local/lib/sealed
@@ -18,10 +19,11 @@ sudo rm -f /etc/sealed-enforce    # new code gets one boot that cannot loop
 sudo rm -rf $lib
 sudo install -d -o root -g root -m 755 $lib
 sudo install -o root -g root -m 755 seal.sh guard $lib/
-sudo install -o root -g root -m 644 server.py verify.py shortcuts.txt ima-policy $lib/
+sudo install -o root -g root -m 644 server.py verify.py e2e.py shortcuts.txt ima-policy $lib/
+sudo install -o root -g root -m 644 ref/leaf.cer $lib/own-leaf.cer
 sed "s#@HOME@#$HOME#g" engine-$role.json | sudo install -o root -g root -m 644 /dev/stdin $lib/engine.json
 if [[ $role == head ]]; then
-    sudo install -o root -g root -m 644 ref-second/{good-boot.json,leaf.cer,root.cer} 
+    sudo install -o root -g root -m 644 ref-second/good-boot.json ref/root.cer $lib/
     sed "s#@HOME@#$HOME#g" engine-second.json | sudo install -o root -g root -m 644 /dev/stdin $lib/engine-second.json
 fi
 echo /opt/sealed-tp2/lib | sudo tee /etc/ld.so.conf.d/sealed-tp2.conf >/dev/null
@@ -29,6 +31,10 @@ sudo ldconfig
 sudo chown -R root:root /opt/sealed-tp2
 sudo chmod -R go-w /opt/sealed-tp2
 sudo install -d -m 755 /etc/ima
+# Keep a policy that was there before, for uninstall.sh.
+if [ -f /etc/ima/ima-policy ] && [ ! -e /etc/ima/ima-policy.before-sealed ] && ! cmp -s ima-policy /etc/ima/ima-policy; then
+    sudo cp -p /etc/ima/ima-policy /etc/ima/ima-policy.before-sealed
+fi
 sudo install -m 644 ima-policy /etc/ima/ima-policy
 # The service starts from the initrd, not from the system disk.
 sudo systemctl disable sealed.service 2>/dev/null || true

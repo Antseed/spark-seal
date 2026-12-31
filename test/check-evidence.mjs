@@ -1,0 +1,37 @@
+// Runs Antseed's own verifier on a running service's evidence: what a buyer of the pool would check.
+//   node test/check-evidence.mjs HOST[:PORT] ref/good-boot.json ANTSEED_REPO [root.pem]
+// ANTSEED_REPO is a built Antseed checkout. root.pem replaces the chip maker's root, for the software tests.
+import { readFileSync } from 'node:fs';
+import { connect } from 'node:net';
+import { join, resolve } from 'node:path';
+import { pathToFileURL } from 'node:url';
+
+const [address, referencePath, repo, rootPath] = process.argv.slice(2);
+const { makeCredential, verifyPlatformEvidence } = await import(
+  pathToFileURL(join(resolve(repo), 'packages/node/dist/colony-pool/e2e.js')).href
+);
+const [host, port = '8898'] = address.split(':');
+
+const call = (request) => new Promise((done, fail) => {
+  let text = '';
+  const socket = connect(Number(port), host, () => socket.write(`${JSON.stringify(request)}\n`));
+  socket.on('data', (chunk) => { text += chunk; });
+  socket.on('error', fail);
+  socket.on('end', () => {
+    const reply = JSON.parse(text);
+    if (reply.error) fail(new Error(`server error ${reply.error}`));
+    else done(reply);
+  });
+});
+
+const challenge = makeCredential(await call({ op: 'identity' }));
+const evidence = await call({ op: 'attest', nonce: challenge.nonce, credential: challenge.credential });
+const result = verifyPlatformEvidence(evidence, {
+  challenge,
+  reference: JSON.parse(readFileSync(referencePath, 'utf8')),
+  ...(rootPath ? { rootCertificate: readFileSync(rootPath, 'utf8') } : {}),
+});
+console.log(result.valid
+  ? `VERIFIED by @antseed/node: ${result.report.verifiedLogEntries} log entries, service key ${result.report.quotedServiceKey}`
+  : `REFUSED by @antseed/node: ${result.reason}`);
+process.exit(result.valid ? 0 : 1);

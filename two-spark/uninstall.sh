@@ -1,0 +1,19 @@
+#!/bin/bash
+# Removes what install.sh put on this machine; reboot afterwards. Safe to run again. /opt/sealed-tp2, the models
+# and the packages stay. It stops at the first failure, with enforcement already off.
+set -e
+# First the initrd, for every kernel: only then does no boot depend on the service.
+sudo rm -f /etc/sealed-enforce /etc/initramfs-tools/hooks/sealed /etc/initramfs-tools/scripts/init-bottom/sealed
+sudo update-initramfs -u -k all
+sudo rm -rf /usr/local/lib/sealed
+sudo rm -f /etc/ld.so.conf.d/sealed-tp2.conf
+sudo ldconfig
+if [ -e /etc/ima/ima-policy.before-sealed ]; then
+    sudo mv /etc/ima/ima-policy.before-sealed /etc/ima/ima-policy
+else
+    sudo rm -f /etc/ima/ima-policy
+fi
+# The kernel line added under "Before you start" (program recording and the BPF security hooks).
+sudo rm -f /etc/default/grub.d/zz-ima.cfg
+sudo update-grub
+echo "removed. Reboot to end this boot's locks."

@@ -318,5 +318,5 @@ Cost measured here: replies as fast as before, long prompts about 60% slower to 
 ## Not done yet
 
 - **Outside review.** Nobody but its authors has tried to break it.
-- **Colony support:** Antseed's Colony pool can't yet carry this proof to buyers, so the private setups are used directly, not through a pool.
+- **Colony support:** a pool worker can relay sealed requests to the two-Spark setup (`two-spark/README.md`, "Serving a Colony pool"), but the pool can't yet carry the proof to buyers, so it is not private through a pool. One private Spark is used directly only.
 - **Published reference values** and a reproducible setup, so a stranger can check your Sparks.

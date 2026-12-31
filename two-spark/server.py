@@ -1,28 +1,43 @@
-"""Holds this boot's only private key (public half written into TPM PCR 15) and runs one rank of the engine.
-head:   checks the second machine's TPM evidence, makes the rank secret, serves buyers.
-second: takes one rank secret per boot, encrypted to its key, and starts the follower with it."""
-import base64, ctypes, glob, hashlib, http.client, json, os, socket, socketserver, struct, subprocess, sys, threading, time
-from cryptography.hazmat.primitives import hashes, serialization
-from cryptography.hazmat.primitives.asymmetric.x25519 import X25519PrivateKey, X25519PublicKey
+"""Holds this boot's only private key (P-256; its hash is extended into TPM PCR 15) and runs one rank of the engine.
+head:   checks the second machine's TPM evidence, makes the rank secret, answers sealed requests.
+second: takes one rank secret per boot, encrypted to its key, and starts the follower with it.
+
+The protocol on port 8898 is JSON lines, one request a connection. Nothing on it is authenticated and none of
+it needs to be: the evidence proves itself, and requests and answers are Antseed's end-to-end envelopes."""
+import base64, ctypes, glob, hashlib, http.client, json, os, re, socket, socketserver, struct, subprocess, sys, threading, time
+from cryptography.hazmat.primitives.asymmetric import ec
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
-from cryptography.hazmat.primitives.kdf.hkdf import HKDF
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)  # -I leaves the script's folder out; it is root's and measured
-import verify  # HERE is /run/sealed-code, unpacked from the initrd (PCR 9)
+import e2e, verify  # HERE is /run/sealed-code, unpacked from the initrd (PCR 9)
 
 PORT = 8898
-SETTINGS = json.load(open(os.path.join(HERE, "engine.json")))
-ROLE = SETTINGS["role"]
 MODEL_NAME = "DeepSeek-V4.1-Flash-1214"
 SOCKET = "/run/sealed/engine.sock"
 IMA = "/sys/kernel/security/ima/ascii_runtime_measurements_sha256"
+PCR_DIR = "/sys/class/tpm/tpm0/pcr-sha256"
 PCRS = verify.PCRS
+TPM_ENV = {"TPM2TOOLS_TCTI": "device:/dev/tpmrm0", "PATH": "/usr/bin:/bin"}
+# The request fields that reach the engine. Anything else the buyer sent is dropped: `keep_seconds` would keep
+# prompt state across requests, and `n` would multiply the work.
+FORWARDED = ("messages", "stream", "temperature", "top_p", "top_k", "min_p", "stop", "seed", "tools", "tool_choice",
+             "parallel_tool_calls", "response_format", "presence_penalty", "frequency_penalty",
+             "reasoning_effort", "reasoning", "thinking", "chat_template_kwargs")
+DEFAULT_MAX_TOKENS, MAX_TOKENS = 8192, 32768
+CHECK_MAX_TOKENS, MAX_CHECK_BYTES = 16, 8 * 1024
+MAX_BUFFERED_BYTES = 11 * 1024 * 1024  # sealed it stays under the pool's 15 MiB
+ADDRESS = re.compile(r"0x[0-9a-fA-F]{40}")
+SETTINGS = {}  # engine.json, read by main()
+ROLE = PEER = key = pub = None
 b64 = lambda b: base64.b64encode(b).decode()
 read = lambda p, mode="rb": open(p, mode).read()
 
 def tpm(*args):
-    subprocess.run(args, check=True, stdout=subprocess.DEVNULL, env={"TPM2TOOLS_TCTI": "device:/dev/tpmrm0", "PATH": "/usr/bin:/bin"})
+    return subprocess.run(args, check=True, capture_output=True, env=TPM_ENV).stdout
+
+def pcr(i):
+    return read(f"{PCR_DIR}/{i}", "r").strip().lower()
 
 def require_locked():
     assert read("/proc/sys/kernel/yama/ptrace_scope").strip() == b"3"
@@ -112,6 +127,8 @@ def require_same_engine(entries):
 
     model = SETTINGS["argv"][2] + "/"
     for path, digest, executed in entries:
+        if path == "/run/sealed-code/own-leaf.cer":
+            continue  # each machine's own TPM intermediate: public, and checked against the root by its reader
         if path == "/run/sealed-code/engine.json":
             same = digest == mine("/run/sealed-code/engine-second.json")
         elif path.startswith(("/opt/sealed-tp2/", "/run/sealed-code/")):
@@ -136,11 +153,10 @@ def check_second():
         verify.refuse("the second machine rebooted or was replaced")
     return pub
 
-def send_secret(pub, secret):
-    mine = X25519PrivateKey.generate()
-    box = secret_box(mine.exchange(X25519PublicKey.from_public_bytes(pub))).encrypt(bytes(12), secret, None)
-    mine_pub = mine.public_key().public_bytes(serialization.Encoding.Raw, serialization.PublicFormat.Raw)
-    verify.call(SETTINGS["peer"], {"op": "secret", "key": b64(mine_pub), "box": b64(box)})
+def send_secret(peer_point, secret):
+    mine = e2e.generate_key()
+    box = secret_box(mine.exchange(ec.ECDH(), e2e.public_key(peer_point))).encrypt(bytes(12), secret, None)
+    verify.call(SETTINGS["peer"], {"op": "secret", "key": b64(e2e.point(mine)), "box": b64(box)})
 
 def stop(why):
     serving.clear()
@@ -195,59 +211,88 @@ class EngineConnection(http.client.HTTPConnection):
             self.sock.close()
             raise ConnectionError("the engine socket was replaced")
 
-def chat(body):
+def engine_body(inner, length, check):
+    """The request the engine gets: the buyer's fields it may set, under this service's model and limits.
+    A pool's own check (a health probe or join test) stays tiny, as Antseed workers cap it."""
+    body = {name: inner[name] for name in FORWARDED if name in inner}
+    asked = inner.get("max_tokens", inner.get("max_completion_tokens"))
+    limit = max(1, min(int(asked), MAX_TOKENS)) if isinstance(asked, (int, float)) else DEFAULT_MAX_TOKENS
+    if check:
+        if length > MAX_CHECK_BYTES:
+            raise ValueError("check request too large")
+        body = {name: body[name] for name in ("messages", "stream") if name in body}
+        limit = min(limit, CHECK_MAX_TOKENS)
+        body.update(reasoning_effort="none", chat_template_kwargs={"enable_thinking": False})
+    body.update(model=MODEL_NAME, max_tokens=limit, stream=body.get("stream") is True)
+    if body["stream"]:
+        body["stream_options"] = {"include_usage": True}
+    return body
+
+def answer(req, send):
+    """Open a sealed request, run it, and send the sealed answer as it arrives. The caller sees only ciphertext
+    (and the token usage, which Antseed's envelope leaves in the clear for metering)."""
     if not serving.is_set():
         raise RuntimeError("not serving")
+    if req["key"] != e2e.point(key).hex():
+        send({"error": "key_changed"})
+        return
+    if not ADDRESS.fullmatch(req["worker"]):
+        raise ValueError("bad worker address")
+    inner, length, base = e2e.open_request(base64.b64decode(req["body"]), req["worker"], key)
+    body = engine_body(inner, length, req.get("check") is True)
+    send({"accepted": True})
     with checking:  # no prompt leaves this machine unless the other one still passes
         try:
             check_second()
         except verify.Refused as why:
             stop(why)
             raise
-    request = {"model": MODEL_NAME, "messages": body["messages"], "max_tokens": min(int(body.get("max_tokens", 1024)), 8192),
-               "chat_template_kwargs": {"enable_thinking": bool(body.get("thinking", False))}}
+    sealer = e2e.ResponseSealer(base, req["worker"])
     connection = EngineConnection("localhost", timeout=600)
-    connection.request("POST", "/v1/chat/completions", json.dumps(request), {"Content-Type": "application/json"})
-    answer = connection.getresponse()
-    data = json.loads(answer.read())
-    if answer.status != 200:
-        raise RuntimeError("engine refused the request")
-    return {"content": data["choices"][0]["message"]["content"], "usage": data["usage"]}
+    try:
+        connection.request("POST", "/v1/chat/completions", json.dumps(body), {"Content-Type": "application/json"})
+        response = connection.getresponse()
+        code = response.status
+        if "text/event-stream" in (response.getheader("Content-Type") or ""):
+            send({"status": code, "contentType": "text/event-stream"})
+            while chunk := response.read1(65536):
+                if sealed := sealer.push(chunk, code):
+                    send({"data": b64(sealed)})
+            send({"data": b64(sealer.finish(code))})
+        else:
+            plain = response.read(MAX_BUFFERED_BYTES + 1)
+            if len(plain) > MAX_BUFFERED_BYTES:
+                raise ValueError("answer too large: ask for a stream")
+            send({"status": code, "contentType": "application/json"})
+            send({"data": b64(sealer.seal_body(plain, code))})
+        send({"end": True})
+    finally:
+        connection.close()  # a caller that hung up stops the engine's work
 
 def secret_box(shared):
-    return AESGCM(HKDF(algorithm=hashes.SHA256(), length=32, salt=None, info=b"sealed-tp2-rank-secret").derive(shared))
+    return AESGCM(e2e.hkdf(shared, None, "sealed-tp2-rank-secret", 32))
 
-def session_keys(shared):
-    okm = HKDF(algorithm=hashes.SHA256(), length=64, salt=None, info=b"sealed-v1").derive(shared)
-    return AESGCM(okm[:32]), AESGCM(okm[32:])
-
-require_locked()
-protect()
-require_no_shortcuts()
-# A missing or edited policy on disk would leave programs unrecorded.
-assert read("/etc/ima/ima-policy") == read(os.path.join(HERE, "ima-policy")), "the IMA policy is not ours"
-assert ROLE in ("head", "second")
-# Read once, before anyone can log in: a later change to the files changes nothing.
-PEER = verify.load_refs(HERE) if ROLE == "head" else None
-os.chdir("/run/sealed")
-key = X25519PrivateKey.generate()
-pub = key.public_key().public_bytes(serialization.Encoding.Raw, serialization.PublicFormat.Raw)
-tpm("tpm2_createek", "-G", "rsa", "-c", "ek.ctx", "-u", "ek.pub")
-tpm("tpm2_createak", "-C", "ek.ctx", "-c", "ak.ctx", "-G", "ecc", "-g", "sha256", "-s", "ecdsa", "-u", "ak.pub", "-n", "ak.name")
-tpm("tpm2_flushcontext", "-t")
-assert read("/sys/class/tpm/tpm0/pcr-sha256/15", "r").strip() == "0" * 64, "another key was already recorded this boot"
-tpm("tpm2_pcrextend", "15:sha256=" + hashlib.sha256(pub).hexdigest())
+def make_key():
+    """This boot's service key and the TPM's two keys. PCR 15 must be empty: nothing else recorded a key."""
+    global key, pub
+    key = e2e.generate_key()
+    pub = e2e.point(key)
+    tpm("tpm2_createek", "-G", "rsa", "-c", "ek.ctx", "-u", "ek.pub")
+    tpm("tpm2_createak", "-C", "ek.ctx", "-c", "ak.ctx", "-G", "ecc", "-g", "sha256", "-s", "ecdsa", "-u", "ak.pub", "-n", "ak.name")
+    tpm("tpm2_flushcontext", "-t")
+    assert pcr(15) == "0" * 64, "another key was already recorded this boot"
+    tpm("tpm2_pcrextend", "15:sha256=" + hashlib.sha256(pub).hexdigest())
 
 attesting = threading.Lock()
 
 def handle(req):
+    """Every op that answers with one line. The evidence uses the field names of @antseed/node's
+    PlatformIdentity and PlatformEvidence, so a buyer passes them to verifyPlatformEvidence unchanged."""
     if req["op"] == "identity":
-        ek = subprocess.run(["tpm2_nvread", "0x01c00002"], check=True, capture_output=True,
-                            env={"TPM2TOOLS_TCTI": "device:/dev/tpmrm0", "PATH": "/usr/bin:/bin"}).stdout
-        return {"ek_cert": b64(ek), "ak_pub": b64(read("ak.pub"))}
+        return {"ekCertificate": b64(tpm("tpm2_nvread", "0x01c00002")), "akPublic": b64(read("ak.pub"))}
     if req["op"] == "attest":
         open("cred", "wb").write(base64.b64decode(req["credential"]))
-        open("nonce", "wb").write(bytes.fromhex(req["nonce"]))
+        nonce = bytes.fromhex(req["nonce"]).hex()
         try:
             tpm("tpm2_startauthsession", "--policy-session", "-S", "s.ctx")
             tpm("tpm2_policysecret", "-S", "s.ctx", "-c", "e")
@@ -258,53 +303,84 @@ def handle(req):
         # The kernel keeps measuring, so retake the quote until the values sent with it are the ones it signed.
         for _ in range(40):
             try:
-                tpm("tpm2_quote", "-c", "ak.ctx", "-l", "sha256:" + ",".join(map(str, PCRS)), "-q", bytes.fromhex(req["nonce"]).hex(),
+                tpm("tpm2_quote", "-c", "ak.ctx", "-l", "sha256:" + ",".join(map(str, PCRS)), "-q", nonce,
                     "-m", "q.msg", "-s", "q.sig", "-f", "plain", "-g", "sha256")
             finally:
                 tpm("tpm2_flushcontext", "-t")
-            pcrs = {i: read(f"/sys/class/tpm/tpm0/pcr-sha256/{i}", "r").strip().lower() for i in PCRS}
-            if read("q.msg")[-32:] == hashlib.sha256(b"".join(bytes.fromhex(pcrs[i]) for i in PCRS)).digest():
+            pcrs = {str(i): pcr(i) for i in PCRS}
+            if read("q.msg")[-32:] == hashlib.sha256(b"".join(bytes.fromhex(pcrs[str(i)]) for i in PCRS)).digest():
                 break
             time.sleep(0.25)
-        return {"secret": b64(read("secret")), "quote": b64(read("q.msg")), "signature": b64(read("q.sig")),
-                "pcrs": pcrs, "ima": read(IMA, "r"), "key": b64(pub)}
-    if req["op"] == "status" and ROLE == "head":
+        return {"intermediateCertificate": b64(read(os.path.join(HERE, "own-leaf.cer"))), "secret": b64(read("secret")),
+                "quote": b64(read("q.msg")), "signature": b64(read("q.sig")), "pcrs": pcrs, "imaLog": read(IMA, "r"),
+                "serviceKey": pub.hex()}
+    if req["op"] == "key" and ROLE == "head":
+        return {"serviceKey": pub.hex(), "serving": serving.is_set()}
+    if req["op"] == "status":
         return {"status": status}
     if req["op"] == "secret" and ROLE == "second":
         # The sender is not checked: this machine holds nobody's data, and it takes one secret per boot.
-        box = secret_box(key.exchange(X25519PublicKey.from_public_bytes(base64.b64decode(req["key"]))))
+        box = secret_box(key.exchange(ec.ECDH(), e2e.public_key(base64.b64decode(req["key"]))))
         secret = box.decrypt(bytes(12), base64.b64decode(req["box"]), None)
         if engine:
             raise RuntimeError("this boot already has its rank secret")
         start_engine(secret)
+        say("following the head")
         return {}
-    if req["op"] == "chat" and ROLE == "head":
-        inbound, outbound = session_keys(key.exchange(X25519PublicKey.from_public_bytes(base64.b64decode(req["key"]))))
-        msg = json.loads(inbound.decrypt(bytes(12), base64.b64decode(req["box"]), None))
-        return {"box": b64(outbound.encrypt(bytes(12), json.dumps(chat(msg)).encode(), None))}
     raise ValueError("unknown op")
 
 class Handler(socketserver.StreamRequestHandler):
     timeout = 600
+
+    def send(self, reply):
+        self.wfile.write(json.dumps(reply).encode() + b"\n")
+
     def handle(self):
         try:
             req = json.loads(self.rfile.readline(1 << 23))
-            if req["op"] in ("chat", "status"):
+            if req["op"] == "e2e" and ROLE == "head":
+                answer(req, self.send)
+                return
+            if req["op"] in ("key", "status"):
                 reply = handle(req)
             else:
                 with attesting:  # the TPM tool files are shared, and one secret is taken
                     reply = handle(req)
         except Exception as error:
-            reply = {"error": type(error).__name__}
-        self.wfile.write(json.dumps(reply).encode() + b"\n")
+            reply = {"error": type(error).__name__}  # never the message: it could quote a prompt
+        try:
+            self.send(reply)
+        except OSError:
+            pass
 
-socketserver.ThreadingTCPServer.allow_reuse_address = True
-socketserver.ThreadingTCPServer.daemon_threads = True
-listener = listen() if ROLE == "head" else None
-server = socketserver.ThreadingTCPServer(("0.0.0.0", PORT), Handler)
-if os.environ.get("NOTIFY_SOCKET"):
-    s = socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM)
-    s.sendto(b"READY=1", os.environ["NOTIFY_SOCKET"].replace("@", "\0", 1))
-if ROLE == "head":  # after READY: the network comes up only once this service has
-    threading.Thread(target=pair, args=(listener,), daemon=True).start()
-server.serve_forever()
+class Server(socketserver.ThreadingTCPServer):
+    allow_reuse_address = True
+    daemon_threads = True
+
+def main():
+    global ROLE, PEER
+    require_locked()
+    protect()
+    require_no_shortcuts()
+    # A missing or edited policy on disk would leave programs unrecorded.
+    assert read("/etc/ima/ima-policy") == read(os.path.join(HERE, "ima-policy")), "the IMA policy is not ours"
+    SETTINGS.update(json.load(open(os.path.join(HERE, "engine.json"))))
+    ROLE = SETTINGS["role"]
+    assert ROLE in ("head", "second")
+    # Read once, before anyone can log in: a later change to the files changes nothing.
+    PEER = verify.load_refs(HERE) if ROLE == "head" else None
+    os.chdir("/run/sealed")
+    make_key()
+    if ROLE == "second":
+        say("waiting for the rank secret")
+    listener = listen() if ROLE == "head" else None
+    server = Server(("0.0.0.0", PORT), Handler)
+    if os.environ.get("NOTIFY_SOCKET"):
+        s = socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM)
+        s.sendto(b"READY=1", os.environ["NOTIFY_SOCKET"].replace("@", "\0", 1))
+    if ROLE == "head":  # after READY: the network comes up only once this service has
+        threading.Thread(target=pair, args=(listener,), daemon=True).start()
+    server.serve_forever()
+
+if __name__ == "__main__":
+    main()
