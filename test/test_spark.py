@@ -35,8 +35,8 @@ folders = []  # removed when the tests end
 def enroll():
     folders.append(tempfile.TemporaryDirectory(prefix="ref-"))
     folder = folders[-1].name
-    _, _, chip, pcrs, entries = verify.attest("127.0.0.1", refs_of())
-    verify.record(folder, refs_of(), chip, pcrs, entries)
+    boot = verify.attest("127.0.0.1", refs_of())
+    verify.record(folder, refs_of(), boot)
     return folder
 
 def antseed_verdict(folder):
@@ -55,8 +55,9 @@ class Evidence(unittest.TestCase):
         self.assertEqual(sorted(record), ["bootPcrs", "chips", "dataPaths", "files"])
         self.assertEqual(record["chips"], [machine.chip()])
         self.assertIn(["/usr/bin/example-server", "sha256:" + fake_spark.sha(b"/usr/bin/example-server").hex(), True], record["files"])
-        pub, _, chip, pcrs, entries = verify.attest("127.0.0.1", refs_of(folder))
-        verify.judge(chip, pcrs, entries, refs_of(folder))
+        boot = verify.attest("127.0.0.1", refs_of(folder))
+        pub = boot.service_key
+        verify.judge(boot, refs_of(folder))
         self.assertEqual(len(pub), 65)
         if REPO:
             self.assertIn("VERIFIED by @antseed/node: 5 log entries, service key " + pub.hex(), antseed_verdict(folder))
@@ -66,9 +67,9 @@ class Evidence(unittest.TestCase):
         folder = enroll()
         machine.files.append(("/usr/bin/other", True))
         machine.log()
-        _, _, chip, pcrs, entries = verify.attest("127.0.0.1", refs_of(folder))
+        boot = verify.attest("127.0.0.1", refs_of(folder))
         with self.assertRaisesRegex(verify.Refused, "/usr/bin/other"):
-            verify.judge(chip, pcrs, entries, refs_of(folder))
+            verify.judge(boot, refs_of(folder))
         if REPO:
             self.assertIn("/usr/bin/other", antseed_verdict(folder))
 
@@ -124,8 +125,8 @@ class Records(unittest.TestCase):
             record["dataPaths"] = narrowed
             with open(path, "w") as f:
                 json.dump(record, f)
-            _, _, chip, pcrs, entries = verify.attest("127.0.0.1", refs_of())
-            verify.record(folder, refs_of(folder), chip, pcrs, entries)
+            boot = verify.attest("127.0.0.1", refs_of())
+            verify.record(folder, refs_of(folder), boot)
             with open(path) as f:
                 self.assertEqual(json.load(f)["dataPaths"], narrowed)
 
@@ -174,11 +175,15 @@ class Requests(unittest.TestCase):
         machine, _ = serving_head(self)
         self.assertEqual(verify.ask("127.0.0.1", e2e.point(machine.server.key), "hi", 20), "Hello")
 
+ENGINE = "/opt/sealed-tp2/bin/engine"
+
 class TwoMachines(unittest.TestCase):
-    def pair(self, change_record=lambda record: None, once=False):
+    def pair(self, change_record=lambda record: None, once=False, engine_file=None):
         """A head pairing with a second machine, its record of it changed by `change_record`. Returns the head
         and what each engine was started with; the machines stay in self.head and self.second."""
-        second = Machine(maker, "second")
+        measured = {} if engine_file is None else {
+            "files": fake_spark.FILES + ((ENGINE, True),), "contents": {ENGINE: engine_file}}
+        second = Machine(maker, "second", **measured)
         listening = second.serve()
         self.addCleanup(listening.server_close)
         self.addCleanup(listening.shutdown)
@@ -193,6 +198,8 @@ class TwoMachines(unittest.TestCase):
         head = Machine(maker, "head", settings={"peer": "127.0.0.1", "argv": ["x", "serve", "/model"]})
         self.head, self.second = head, second
         server = head.server
+        head.write("engine", b"same")  # the head's own copy of the engine
+        server.open = lambda path, *args: open(head.path("engine") if path == ENGINE else path, *args)
         server.make_key()
         server.PEER = refs_of(record)
         got = {}
@@ -223,7 +230,7 @@ class TwoMachines(unittest.TestCase):
     def test_a_second_machine_that_changed_stops_the_head_before_the_next_prompt(self):
         server, got = self.pair()
         self.assertEqual(server.status, "serving")
-        server.engine.append(types.SimpleNamespace(kill=lambda: got.update(killed=True)))
+        server.engine.append(types.SimpleNamespace(kill=lambda: got.update(killed=True), poll=lambda: None))
         asked = []
         server.EngineConnection = lambda *args, **kwargs: asked.append(1)
         listening = server.Server(("127.0.0.1", 0), server.Handler)
@@ -240,6 +247,28 @@ class TwoMachines(unittest.TestCase):
         self.assertTrue(got["killed"])
         self.assertEqual(asked, [])
 
+    def test_a_head_whose_engine_exited_stops_saying_it_serves(self):
+        server, _ = self.pair()
+        exit_code, exited = [None], threading.Event()
+        process = types.SimpleNamespace(kill=lambda: None, poll=lambda: exit_code[0], wait=lambda: exited.wait(10))
+        server.engine.append(process)
+        self.assertTrue(server.ready())
+        watcher = threading.Thread(target=server.watch_engine, args=(process,), daemon=True)
+        watcher.start()
+        exit_code[0] = 1
+        self.assertFalse(server.ready())  # before the watcher has noticed
+        exited.set()
+        watcher.join(10)
+        self.assertFalse(server.serving.is_set())
+        self.assertIn("the engine exited", server.status)
+
+    def test_a_follower_running_another_engine_gets_no_secret(self):
+        for changed, paired in ((False, True), (True, False)):
+            server, got = self.pair(once=not paired, engine_file=b"other" if changed else b"same")
+            self.assertEqual(bool(got), paired, server.status)
+            if not paired:
+                self.assertIn("does not run what this one runs: /opt/sealed-tp2/bin/engine", server.status)
+
     def test_a_record_stays_one_machine_s(self):
         first = Machine(maker, "second")
         listening = first.serve()
@@ -252,9 +281,9 @@ class TwoMachines(unittest.TestCase):
         self.addCleanup(listening.server_close)
         self.addCleanup(listening.shutdown)
         verify.PORT = listening.server_address[1]
-        _, _, chip, pcrs, entries = verify.attest("127.0.0.1", refs_of())
+        boot = verify.attest("127.0.0.1", refs_of())
         with self.assertRaisesRegex(verify.Refused, "another TPM chip"):
-            verify.record(folder, refs_of(folder), chip, pcrs, entries)
+            verify.record(folder, refs_of(folder), boot)
 
 CHANNEL = "0x" + "cd" * 32
 
@@ -368,10 +397,11 @@ class BrokenOff(unittest.TestCase):
 
     def test_watches_a_caller_on_a_descriptor_select_cannot(self):
         soft, hard = resource.getrlimit(resource.RLIMIT_NOFILE)
-        if hard != resource.RLIM_INFINITY and hard <= 1100:
+        if hard != resource.RLIM_INFINITY and hard < 1025:
             self.skipTest("this runner cannot open a descriptor above 1023")
-        if soft <= 1100:
-            resource.setrlimit(resource.RLIMIT_NOFILE, (1200, hard))
+        if soft < 1025:
+            wanted = 1200 if hard == resource.RLIM_INFINITY else min(1200, hard)
+            resource.setrlimit(resource.RLIMIT_NOFILE, (wanted, hard))
             self.addCleanup(resource.setrlimit, resource.RLIMIT_NOFILE, (soft, hard))
         closed = fake_spark.load_server().closed
         one, other = socket.socketpair()

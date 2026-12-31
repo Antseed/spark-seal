@@ -36,10 +36,11 @@ class Maker:
         return self.root.public_bytes(serialization.Encoding.PEM)
 
 class Machine:
-    def __init__(self, maker, role, settings=None, files=FILES, violations=()):
+    def __init__(self, maker, role, settings=None, files=FILES, violations=(), contents=None):
         self.folder = tempfile.TemporaryDirectory(prefix="spark-")  # removed with the machine
         self.dir = self.folder.name
         self.files, self.violations = list(files), set(violations)
+        self.contents = contents or {}  # what a measured file holds, where a test cares
         middle = ec.generate_private_key(ec.SECP256R1())
         self.ek = rsa.generate_private_key(public_exponent=65537, key_size=2048)
         self.ak = ec.generate_private_key(ec.SECP256R1())
@@ -78,7 +79,7 @@ class Machine:
         running, lines = {10: bytes(32), 12: bytes(32)}, []
         for path, executed in self.files:
             index, violation = 12 if executed else 10, path in self.violations
-            digest = bytes(32) if violation else sha(path.encode())
+            digest = bytes(32) if violation else sha(self.contents.get(path, path.encode()))
             field, name = b"sha256:\0" + digest, path.encode() + b"\0"
             entry = sha(struct.pack("<I", len(field)) + field + struct.pack("<I", len(name)) + name)
             running[index] = sha(running[index] + (b"\xff" * 32 if violation else entry))
@@ -207,7 +208,7 @@ if __name__ == "__main__":
         f.write(maker.pem())
     refs = {"root": maker.root, "good": None}
     verify.PORT = listening.server_address[1]
-    _, _, chip, pcrs, entries = verify.attest("127.0.0.1", refs)
-    verify.record(machine.dir, refs, chip, pcrs, entries)
+    boot = verify.attest("127.0.0.1", refs)
+    verify.record(machine.dir, refs, boot)
     print(f"ready {machine.path('root.pem')} {machine.path('good-boot.json')}", flush=True)
     threading.Event().wait()

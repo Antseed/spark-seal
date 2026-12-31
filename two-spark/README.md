@@ -169,7 +169,9 @@ sudo touch /etc/sealed-enforce && sudo update-initramfs -u && sudo update-grub &
 the check refuses until a reboot.
 
 Records hold only for enforcing boots. After any rebuild of S's initrd (kernel or driver update, a new
-`install.sh`): redo 1 to 9. `install.sh` always turns enforcement off, so start from the machine's step.
+`install.sh`): redo the whole list, through enrolling H again and verifying it, since H's initrd carries S's
+record. Then give pools and buyers H's new `good-boot.json` before the worker serves again. `install.sh`
+always turns enforcement off, so start from the machine's step.
 Records come from the owner's machines; a real buyer needs ones published independently.
 
 ## If it will not boot

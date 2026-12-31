@@ -2,11 +2,10 @@
 //   node test/gen-vectors.mjs ANTSEED_REPO
 import { writeFileSync } from 'node:fs';
 import { createRequire } from 'node:module';
-import { join, resolve } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
+import { colonyModulePath } from './antseed.mjs';
 
-const repo = resolve(process.argv[2]);
-const dist = join(repo, 'packages/node/dist/colony-pool/worker-crypto.js');
+const dist = colonyModulePath(process.argv[2], 'worker-crypto.js');
 const { generateWorkerEncryptionKey, openRequest, sealRequest, ResponseSealer, workerKeyHex } = await import(pathToFileURL(dist).href);
 const { Wallet } = createRequire(dist)('ethers');
 

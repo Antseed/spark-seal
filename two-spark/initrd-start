@@ -70,7 +70,7 @@ done
 # `verify.py status HOST` says where the service is, and `sudo dmesg` has what was printed.
 if [ -e /run/sealed-code/enforce ]; then
     mkdir -p /run/systemd/journald.conf.d
-    printf '[Journal]\nStorage=none\nForwardToKMsg=yes\n' > /run/systemd/journald.conf.d/zz-sealed.conf
+    printf '[Journal]\nStorage=none\nForwardToKMsg=yes\nMaxLevelKMsg=info\n' > /run/systemd/journald.conf.d/zz-sealed.conf
 fi
 
 # The system must boot the real init, or the unit above is never read.

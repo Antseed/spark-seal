@@ -204,16 +204,17 @@ def attest(host, refs):
 def boot_of(pcrs):
     return {i: pcrs[i] for i in ("0", "2", "4", "7", "8", "9", "14")}
 
-def judge(chip, pcrs, entries, refs):
+def judge(boot, refs):
     """The machine is one the record names, its boot is the recorded one, and nothing ran or was read by root that
     the record lacks. Anyone can write a good boot's values into a TPM module of their own, so a record that names
     no chip accepts no machine."""
+    chip, pcrs, entries = boot.chip, boot.pcrs, boot.entries
     good = refs["good"]
     if not good:
         refuse("no record of a good boot")
     if chip not in good.get("chips", []):
         refuse(f"this TPM chip is not the recorded machine's: {chip}")
-    if pcrs["12"] == "0" * 64:
+    if boot.pcrs["12"] == "0" * 64:
         refuse("programs were not recorded: the IMA policy was not loaded")
     if set(good["bootPcrs"].get("9", "0")) == {"0"}:
         refuse("the record measured no initrd (PCR 9)")
@@ -226,9 +227,10 @@ def judge(chip, pcrs, entries, refs):
     if unknown:
         refuse(f"{len(unknown)} unexpected programs or files, e.g. " + ", ".join(p for p, _, _ in unknown[:6]))
 
-def record(folder, refs, chip, pcrs, entries):
+def record(folder, refs, boot):
     """Adds this boot to the record: {chips, bootPcrs, files: [[path, digest, executed]], dataPaths}. A record is
     of one machine: its chip is fixed by the first boot recorded."""
+    chip, pcrs, entries = boot.chip, boot.pcrs, boot.entries
     chips = (refs["good"] or {}).get("chips") or [chip]
     if chip not in chips:
         refuse(f"the record is of another TPM chip than this one ({chip}): delete it to record this machine")
@@ -272,14 +274,13 @@ def main():
         refuse("unknown mode " + mode)
     refs = load_refs(folder)
     boot = attest(host, refs)
-    chip, pcrs, entries = boot.chip, boot.pcrs, boot.entries
     if mode == "enroll":
-        if pcrs["12"] == "0" * 64:
+        if boot.pcrs["12"] == "0" * 64:
             refuse("programs were not recorded: the IMA policy was not loaded")
-        print(f"enrolled TPM chip {chip}: check it is this machine's. {record(folder, refs, chip, pcrs, entries)} programs and files")
+        print(f"enrolled TPM chip {boot.chip}: check it is this machine's. {record(folder, refs, boot)} programs and files")
         return
-    judge(chip, pcrs, entries, refs)
-    print(f"VERIFIED: real TPM, expected boot, {len(entries)} log entries all expected, keys recorded at boot")
+    judge(boot, refs)
+    print(f"VERIFIED: real TPM, expected boot, {len(boot.entries)} log entries all expected, keys recorded at boot")
     print(ask(host, boot.service_key, args[2] if len(args) > 2 else "Say hello in one sentence.", int(args[3]) if len(args) > 3 else 300))
 
 if __name__ == "__main__":

@@ -189,11 +189,9 @@ class ResponseSealer:
 
     def finish(self, status):
         self.buffer += self.decoder.decode(b"", True)
-        # What is left was never ended by a blank line, so no client dispatches it: it is passed on, not counted
-        # as the engine's [DONE].
-        tail = self._event(self.buffer, status, dispatched=False) if self.buffer.strip() else ""
+        # What is left was never ended by a blank line, so no client would dispatch it: it is dropped.
         self.buffer = ""
-        return (tail + self._record(b"", status, True)).encode()
+        return self._record(b"", status, True).encode()
 
     def _record(self, plaintext, status, end):
         seq, self.seq = self.seq, self.seq + 1
@@ -208,11 +206,11 @@ class ResponseSealer:
             out.update(self._receipt(status))
         return f"data: {compact(out)}\n\n"
 
-    def _event(self, event, status, dispatched=True):
+    def _event(self, event, status):
         out = self._record(event.encode(), status, False)
         data = event_data(event)
-        self.complete = self.complete or (dispatched and data == "[DONE]")
-        usage = usage_of(data) if data and dispatched else None  # only an event a client would see is counted
+        self.complete = self.complete or data == "[DONE]"
+        usage = usage_of(data) if data else None
         if usage is not None:
             self._count(usage)
             out += f"data: {compact({'choices': [], 'usage': usage})}\n\n"
@@ -242,10 +240,13 @@ def seal_request(body, recipients):
     outer["antseed_e2e"] = {"v": VERSION, "recipients": entries, "ct": b64(ct)}
     return compact(outer).encode(), bases
 
+def key_of(envelope, bases):
+    """The key of the answer whose first envelope this is."""
+    return response_key(bases[envelope["worker"].lower()], un(envelope["salt"]))
+
 def open_body(body, status, bases):
     envelope = json.loads(body)["antseed_e2e"]
-    key = response_key(bases[envelope["worker"].lower()], un(envelope["salt"]))
-    return unseal(key, 0, response_aad(status, 0, True), un(envelope["ct"]))
+    return unseal(key_of(envelope, bases), 0, response_aad(status, 0, True), un(envelope["ct"]))
 
 def open_stream(data, status, bases):
     """The plaintext SSE of a whole sealed stream; raises unless it ends with the authenticated end record."""
@@ -258,7 +259,7 @@ def open_stream(data, status, bases):
         if complete or envelope["seq"] != seq:
             raise ValueError("answer events are out of order")
         if seq == 0:
-            key = response_key(bases[envelope["worker"].lower()], un(envelope["salt"]))
+            key = key_of(envelope, bases)
         complete = envelope.get("end") is True
         plaintext = unseal(key, seq, response_aad(status, seq, complete), un(envelope["ct"]))
         if not complete:

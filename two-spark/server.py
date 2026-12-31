@@ -103,6 +103,14 @@ serving = threading.Event()
 checking = threading.Lock()
 second_key = []
 
+def ready():
+    """Serving, with every engine process this machine started still running."""
+    return serving.is_set() and all(process.poll() is None for process in engine)
+
+def watch_engine(process):
+    process.wait()
+    stop("the engine exited")
+
 def say(text):
     global status
     status = text
@@ -150,7 +158,7 @@ def check_second():
     """Fresh TPM evidence from the second machine, judged by the record that came in this initrd: its chip must
     be the one recorded. Once the secret is sent, it must still be the same boot: the same key."""
     boot = verify.attest(SETTINGS["peer"], PEER)
-    verify.judge(boot.chip, boot.pcrs, boot.entries, PEER)
+    verify.judge(boot, PEER)
     require_same_engine(boot.entries)
     if second_key and boot.service_key != second_key[0]:
         verify.refuse("the second machine rebooted or was replaced")
@@ -200,6 +208,8 @@ def pair(listener):
         check_second()  # what both engines loaded on the way up
         serving.set()
         say("serving")
+        for process in engine:
+            threading.Thread(target=watch_engine, args=(process,), daemon=True).start()
     except Exception as error:
         stop(f"{type(error).__name__}: {error}")
 
@@ -248,8 +258,7 @@ class Caller:
     def __init__(self, sock):
         self.sock, self.engine = sock, None  # engine: the socket to it, held here because http.client may let go
         self.gone, self.done = threading.Event(), threading.Event()
-        if sock is not None:
-            threading.Thread(target=self.watch, daemon=True).start()
+        threading.Thread(target=self.watch, daemon=True).start()
 
     def watch(self):
         while not self.done.wait(0.1):
@@ -268,15 +277,15 @@ class Caller:
 
     def check(self):
         """Raises once the caller has left, looking at the connection now: the watcher may not have yet."""
-        if not self.gone.is_set() and self.sock is not None and closed(self.sock):
+        if not self.gone.is_set() and closed(self.sock):
             self.gone.set()
         if self.gone.is_set():
             raise Gone()
 
-def answer(req, send, sock=None):
+def answer(req, send, sock):
     """Open a sealed request, run it, and send the sealed answer as it arrives, with a signed receipt of what it
     used. The caller sees only ciphertext (and the token usage, which Antseed's envelope leaves in the clear)."""
-    if not serving.is_set():
+    if not ready():
         raise RuntimeError("not serving")
     if req["key"] != pub.hex():
         send({"error": "key_changed"})
@@ -368,37 +377,42 @@ def make_key():
 
 attesting = threading.Lock()
 
+def attest_reply(req):
+    """This boot's evidence for one challenge."""
+    open("cred", "wb").write(base64.b64decode(req["credential"]))
+    nonce = bytes.fromhex(req["nonce"]).hex()
+    try:
+        tpm("tpm2_startauthsession", "--policy-session", "-S", "s.ctx")
+        tpm("tpm2_policysecret", "-S", "s.ctx", "-c", "e")
+        tpm("tpm2_activatecredential", "-c", "ak.ctx", "-C", "ek.ctx", "-i", "cred", "-o", "secret", "-P", "session:s.ctx")
+        tpm("tpm2_flushcontext", "s.ctx")
+    finally:
+        tpm("tpm2_flushcontext", "-t")
+    # The kernel keeps measuring, so retake the quote until the values sent with it are the ones it signed.
+    for _ in range(40):
+        try:
+            tpm("tpm2_quote", "-c", "ak.ctx", "-l", "sha256:" + ",".join(map(str, PCRS)), "-q", nonce,
+                "-m", "q.msg", "-s", "q.sig", "-f", "plain", "-g", "sha256")
+        finally:
+            tpm("tpm2_flushcontext", "-t")
+        pcrs = {str(i): pcr(i) for i in PCRS}
+        quote = read("q.msg")
+        if quote[-32:] == hashlib.sha256(b"".join(bytes.fromhex(pcrs[str(i)]) for i in PCRS)).digest():
+            break
+        time.sleep(0.25)
+    return {"intermediateCertificate": b64(read(os.path.join(HERE, "own-leaf.cer"))), "secret": b64(read("secret")),
+            "quote": b64(quote), "signature": b64(read("q.sig")), "pcrs": pcrs, "imaLog": read(IMA, "r"),
+            "serviceKey": pub.hex(), "signingKey": signing_pub.hex()}
+
 def handle(req):
     """Every op that answers with one line. The evidence uses the field names of @antseed/node's
     PlatformIdentity and PlatformEvidence, so a buyer passes them to verifyPlatformEvidence unchanged."""
     if req["op"] == "identity":
         return {"ekCertificate": b64(tpm("tpm2_nvread", "0x01c00002")), "akPublic": b64(read("ak.pub"))}
     if req["op"] == "attest":
-        open("cred", "wb").write(base64.b64decode(req["credential"]))
-        nonce = bytes.fromhex(req["nonce"]).hex()
-        try:
-            tpm("tpm2_startauthsession", "--policy-session", "-S", "s.ctx")
-            tpm("tpm2_policysecret", "-S", "s.ctx", "-c", "e")
-            tpm("tpm2_activatecredential", "-c", "ak.ctx", "-C", "ek.ctx", "-i", "cred", "-o", "secret", "-P", "session:s.ctx")
-            tpm("tpm2_flushcontext", "s.ctx")
-        finally:
-            tpm("tpm2_flushcontext", "-t")
-        # The kernel keeps measuring, so retake the quote until the values sent with it are the ones it signed.
-        for _ in range(40):
-            try:
-                tpm("tpm2_quote", "-c", "ak.ctx", "-l", "sha256:" + ",".join(map(str, PCRS)), "-q", nonce,
-                    "-m", "q.msg", "-s", "q.sig", "-f", "plain", "-g", "sha256")
-            finally:
-                tpm("tpm2_flushcontext", "-t")
-            pcrs = {str(i): pcr(i) for i in PCRS}
-            if read("q.msg")[-32:] == hashlib.sha256(b"".join(bytes.fromhex(pcrs[str(i)]) for i in PCRS)).digest():
-                break
-            time.sleep(0.25)
-        return {"intermediateCertificate": b64(read(os.path.join(HERE, "own-leaf.cer"))), "secret": b64(read("secret")),
-                "quote": b64(read("q.msg")), "signature": b64(read("q.sig")), "pcrs": pcrs, "imaLog": read(IMA, "r"),
-                "serviceKey": pub.hex(), "signingKey": signing_pub.hex()}
+        return attest_reply(req)
     if req["op"] == "key" and ROLE == "head":
-        return {"serviceKey": pub.hex(), "signingKey": signing_pub.hex(), "serving": serving.is_set()}
+        return {"serviceKey": pub.hex(), "signingKey": signing_pub.hex(), "serving": ready()}
     if req["op"] == "status":
         return {"status": status}
     if req["op"] == "secret" and ROLE == "second":

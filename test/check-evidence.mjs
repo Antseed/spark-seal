@@ -3,12 +3,12 @@
 // ANTSEED_REPO is a built Antseed checkout. root.pem replaces the chip maker's root, for the software tests.
 import { readFileSync } from 'node:fs';
 import { connect } from 'node:net';
-import { join, resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
+import { colonyModulePath } from './antseed.mjs';
 
 const [address, referencePath, repo, rootPath] = process.argv.slice(2);
 const { makeCredential, verifyPlatformEvidence } = await import(
-  pathToFileURL(join(resolve(repo), 'packages/node/dist/colony-pool/e2e.js')).href
+  pathToFileURL(colonyModulePath(repo, 'e2e.js')).href
 );
 const [host, port = '8898'] = address.split(':');
 
