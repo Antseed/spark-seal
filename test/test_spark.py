@@ -154,6 +154,38 @@ class Requests(unittest.TestCase):
         self.assertEqual(engine.requests[0]["stream_options"], {"include_usage": True})
         self.assertEqual(replies[-1], {"end": True})
 
+    def test_keeps_the_engine_s_refusal_and_its_status(self):
+        machine, engine = serving_head(self)
+        engine.refusal = (429, b'{"error":{"message":"too many"}}')
+        replies, data, bases, _ = ask(machine, {"model": "m", "messages": []})
+        self.assertEqual([r["status"] for r in replies if "status" in r], [429])
+        self.assertEqual(e2e.open_body(data, 429, bases), engine.refusal[1])
+        with self.assertRaises(Exception):
+            e2e.open_body(data, 200, bases)
+
+    def test_refuses_more_requests_than_it_holds_and_frees_the_place_of_a_caller_that_left(self):
+        machine, engine = serving_head(self)
+        machine.server.MAX_REQUESTS = 2
+        asked, release = threading.Event(), threading.Event()
+        machine.server.check_second = lambda: (asked.set(), release.wait(10))
+        request, _, _ = sealed_request(machine, {"model": "m", "messages": []})
+        first = send_line(request)  # holds the follower check
+        self.assertTrue(asked.wait(10))
+        waiting = send_line(request)
+        self.assertEqual(json.loads(waiting.makefile("rb").readline()), {"accepted": True})
+        replies, _, _, _ = ask(machine, {"model": "m", "messages": []})
+        self.assertEqual(replies, [{"error": "busy"}])
+        waiting.close()
+        for _ in range(100):
+            if len(machine.server.slots) == 1:
+                break
+            time.sleep(0.05)
+        self.assertEqual(len(machine.server.slots), 1, "the caller that left still holds its place")
+        release.set()
+        with first:
+            self.assertIn({"end": True}, [json.loads(line) for line in first.makefile("rb")])
+        self.assertEqual(len(engine.requests), 1)
+
     def test_keeps_a_pool_check_tiny(self):
         machine, engine = serving_head(self)
         ask(machine, {"model": "m", "messages": [], "max_tokens": 500, "tools": []}, check=True)

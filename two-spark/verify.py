@@ -143,6 +143,10 @@ def check_quote(ak, reply, nonce):
         refuse("PCR values do not match the signed quote")
     return reply["pcrs"]
 
+def key_measurement(service_key, signing_key):
+    """What PCR 15 is extended with at boot: the keys this boot made."""
+    return sha(service_key + signing_key)
+
 def check_log(text, pcrs):
     """Recompute every entry from its file hash and path, so neither can be edited.
     PCR 12 holds what was executed, PCR 10 what was only read. A violation (a file open for writing while it
@@ -197,7 +201,7 @@ def attest(host, refs):
     pub, signing = bytes.fromhex(reply["serviceKey"]), bytes.fromhex(reply["signingKey"])
     e2e.public_key(pub)
     e2e.public_key(signing)
-    if pcrs["15"] != sha(bytes(32) + sha(pub + signing)).hex():
+    if pcrs["15"] != sha(bytes(32) + key_measurement(pub, signing)).hex():
         refuse("these are not the keys recorded at boot")
     return AttestedBoot(pub, signing, chip, pcrs, entries)
 
@@ -247,14 +251,14 @@ def ask(host, pub, prompt, limit):
     worker = "0x" + "00" * 19 + "01"  # any address: the service has no identity of its own
     body = {"model": "sealed", "messages": [{"role": "user", "content": prompt}], "max_tokens": limit}
     sealed, bases = e2e.seal_request(body, [(worker, pub)])
-    status, data = None, b""
+    status, data = None, bytearray()
     with exchange(host, {"op": "e2e", "worker": worker, "key": pub.hex(), "body": b64(sealed)}) as replies:
         for line in replies:
             reply = json.loads(line)
             if "error" in reply:
                 refuse("server error " + reply["error"])
             status = reply.get("status", status)
-            data += un(reply.get("data", ""))
+            data.extend(un(reply.get("data", "")))
             if reply.get("end"):
                 plain = e2e.open_body(data, status, bases)
                 if status != 200:

@@ -15,7 +15,7 @@ class FromTypeScript(unittest.TestCase):
         self.body = e2e.un(V["sealedRequest"])
 
     def test_opens_the_request(self):
-        inner, _, _ = e2e.open_request(self.body, V["worker"], self.key)
+        inner, _, _, _ = e2e.open_request(self.body, V["worker"], self.key)
         self.assertEqual(inner, V["request"])
 
     def test_refuses_another_key_worker_model_or_ciphertext(self):
@@ -33,7 +33,7 @@ class FromTypeScript(unittest.TestCase):
             e2e.open_request(json.dumps(cut), V["worker"], self.key)
 
     def test_seals_the_same_bytes(self):
-        _, _, base = e2e.open_request(self.body, V["worker"], self.key)
+        _, _, base, _ = e2e.open_request(self.body, V["worker"], self.key)
         salt = e2e.un(V["salt"])
         stream = e2e.ResponseSealer(base, V["worker"], salt)
         sealed = b"".join(stream.push(e2e.un(c), 200) for c in V["chunks"]) + stream.finish(200)

@@ -147,6 +147,7 @@ class Engine(http.server.ThreadingHTTPServer):
         self.requests = []
         self.broken, self.hold, self.dropped = False, None, threading.Event()
         self.short, self.stall, self.tail = False, None, None
+        self.refusal = None  # (status, body) to answer with instead
         threading.Thread(target=self.serve_forever, daemon=True).start()
 
 class EngineHandler(http.server.BaseHTTPRequestHandler):
@@ -157,6 +158,13 @@ class EngineHandler(http.server.BaseHTTPRequestHandler):
             self.connection.settimeout(10)
             if not self.connection.recv(1):
                 self.server.dropped.set()
+            return
+        if self.server.refusal:
+            status, text = self.server.refusal
+            self.send_response(status)
+            self.send_header("Content-Type", "application/json")
+            self.end_headers()
+            self.wfile.write(text)
             return
         usage = {"prompt_tokens": 7, "completion_tokens": 2, "total_tokens": 9}
         if body["stream"]:

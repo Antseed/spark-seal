@@ -5,3 +5,4 @@ __pycache__/
 *.cer
 !ref/root.cer
 !two-spark/ref/root.cer
+/two-spark/ref/good-boot.json

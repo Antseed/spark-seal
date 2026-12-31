@@ -17,7 +17,11 @@ const call = (request) => new Promise((done, fail) => {
   const socket = connect(Number(port), host, () => socket.write(`${JSON.stringify(request)}\n`));
   // Decoded across chunks: a path in the log may split a multibyte character.
   socket.setEncoding('utf8');
-  socket.on('data', (chunk) => { text += chunk; });
+  socket.on('data', (chunk) => {
+    text += chunk;
+    // The log a reply carries is at most 8 MiB to Antseed's verifier; past twice that it is not evidence.
+    if (text.length > 16 * 1024 * 1024) socket.destroy(new Error(`the answer to ${request.op} is over 16 MiB`));
+  });
   socket.on('error', fail);
   // The whole exchange has this long, however slowly bytes keep arriving.
   const deadline = setTimeout(() => socket.destroy(new Error(`no answer to ${request.op} in 30 s`)), 30_000);

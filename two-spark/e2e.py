@@ -69,13 +69,12 @@ def parsed(body):
     """A sealed request's JSON: taken as it is when already parsed, as its ciphertext can be large."""
     return body if isinstance(body, dict) else json.loads(body)
 
-def request_context(body):
+def request_context(envelope, ciphertext):
     """(payment channel, SHA-256 of the ciphertext) of a sealed request: what its receipt names."""
-    envelope = parsed(body)["antseed_e2e"]
     channel = envelope.get("channel")
     if not isinstance(channel, str) or not re.fullmatch(r"0x[0-9a-fA-F]{64}", channel):
         channel = ZERO_CHANNEL
-    return channel.lower(), hashlib.sha256(un(envelope["ct"])).hexdigest()
+    return channel.lower(), hashlib.sha256(ciphertext).hexdigest()
 
 def counts_of(usage):
     """(input, cached input, output) of an OpenAI-style usage object, as Antseed bills it: cache hits are
@@ -97,7 +96,7 @@ def receipt_message(worker, channel, request, answer, status, counts):
 # ── worker side ──
 
 def open_request(body, worker, key):
-    """(plaintext JSON object, plaintext length, response base key) of a request sealed to `key` for `worker`."""
+    """(plaintext JSON object, plaintext length, response base key, (channel, request digest)) of a request sealed to `key` for `worker`."""
     outer = parsed(body)
     envelope, model = outer["antseed_e2e"], outer["model"]
     if envelope["v"] != VERSION or not isinstance(model, str):
@@ -114,11 +113,12 @@ def open_request(body, worker, key):
     ephemeral = un(mine["epk"])
     wrap, base = recipient_keys(key.exchange(ec.ECDH(), public_key(ephemeral)), ephemeral, point(key))
     content_key = unseal(wrap, 0, wrap_aad(workers, model), un(mine["wk"]))
-    plaintext = unseal(content_key, 0, request_aad(workers, model), un(envelope["ct"]))
+    ciphertext = un(envelope["ct"])
+    plaintext = unseal(content_key, 0, request_aad(workers, model), ciphertext)
     inner = json.loads(plaintext)
     if inner.get("model") != model:
         raise ValueError("inner and outer model differ")
-    return inner, len(plaintext), base
+    return inner, len(plaintext), base, request_context(envelope, ciphertext)
 
 def split_events(buffer):
     parts = buffer.replace("\r\n", "\n").split("\n\n")

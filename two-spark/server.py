@@ -31,6 +31,8 @@ MAX_BUFFERED_BYTES = 11 * 1024 * 1024  # sealed it stays under the pool's 15 MiB
 # A pool's frame to a worker is at most 16 MiB, so no sealed request is larger. Its line here carries it in base64.
 MAX_BODY_BYTES = 16 * 1024 * 1024
 MAX_LINE_BYTES = 4 * ((MAX_BODY_BYTES + 2) // 3) + 64 * 1024
+# Sealed requests held at once, waiting ones included: each keeps its whole prompt in locked memory.
+MAX_REQUESTS = 32
 ADDRESS = re.compile(r"0x[0-9a-fA-F]{40}")
 SETTINGS = {}  # engine.json, read by main()
 ROLE = PEER = key = pub = signing = signing_pub = None
@@ -101,6 +103,7 @@ def listen():
 status = "starting"
 serving = threading.Event()
 checking = threading.Lock()
+slots = []  # one token per sealed request being held
 second_key = []
 
 def ready():
@@ -292,24 +295,38 @@ def answer(req, send, sock):
         return
     if not ADDRESS.fullmatch(req["worker"]):
         raise ValueError("bad worker address")
+    token = object()
+    slots.append(token)  # appended before counted, so two at once cannot both take the last place
+    try:
+        if len(slots) > MAX_REQUESTS:
+            send({"error": "busy"})
+            return
+        open_and_run(req, send, sock)
+    finally:
+        slots.remove(token)
+
+def open_and_run(req, send, sock):
     body_bytes = base64.b64decode(req["body"])
     if len(body_bytes) > MAX_BODY_BYTES:
         send({"error": "request_too_large"})
         return
     sealed = json.loads(body_bytes)
-    inner, length, base = e2e.open_request(sealed, req["worker"], key)
+    inner, length, base, (channel, request) = e2e.open_request(sealed, req["worker"], key)
     body = engine_body(inner, length, req.get("check") is True)
     send({"accepted": True})
     caller = Caller(sock)
     try:
-        with checking:  # no prompt leaves this machine unless the other one still passes
+        while not checking.acquire(timeout=0.1):
+            caller.check()  # a caller that left while waiting gives its place up
+        try:  # no prompt leaves this machine unless the other one still passes
             caller.check()
             try:
                 check_second()
             except verify.Refused as why:
                 stop(why)
                 raise
-        channel, request = e2e.request_context(sealed)
+        finally:
+            checking.release()
         sealer = e2e.ResponseSealer(base, req["worker"], receipt=(signing, channel, request))
         run_engine(body, sealer, send, caller)
     finally:
@@ -373,7 +390,7 @@ def make_key():
     tpm("tpm2_createak", "-C", "ek.ctx", "-c", "ak.ctx", "-G", "ecc", "-g", "sha256", "-s", "ecdsa", "-u", "ak.pub", "-n", "ak.name")
     tpm("tpm2_flushcontext", "-t")
     assert pcr(15) == "0" * 64, "another key was already recorded this boot"
-    tpm("tpm2_pcrextend", "15:sha256=" + hashlib.sha256(pub + signing_pub).hexdigest())
+    tpm("tpm2_pcrextend", "15:sha256=" + verify.key_measurement(pub, signing_pub).hex())
 
 attesting = threading.Lock()
 
