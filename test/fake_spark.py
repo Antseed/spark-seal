@@ -37,7 +37,8 @@ class Maker:
 
 class Machine:
     def __init__(self, maker, role, settings=None, files=FILES, violations=()):
-        self.dir = tempfile.mkdtemp(prefix="spark-")
+        self.folder = tempfile.TemporaryDirectory(prefix="spark-")  # removed with the machine
+        self.dir = self.folder.name
         self.files, self.violations = list(files), set(violations)
         middle = ec.generate_private_key(ec.SECP256R1())
         self.ek = rsa.generate_private_key(public_exponent=65537, key_size=2048)

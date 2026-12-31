@@ -22,7 +22,9 @@ if [ -n "$ours" ] && [ "$now" = "$ours" ]; then
 elif [ -e /etc/ima/ima-policy.before-sealed ] || [ -e /etc/ima/ima-policy.created-by-sealed ]; then
     echo "/etc/ima/ima-policy is not the one install.sh wrote: left as it is (any earlier one is ima-policy.before-sealed)" >&2
 fi
-# The kernel line added under "Before you start" (program recording and the BPF security hooks).
-sudo rm -f /etc/default/grub.d/zz-ima.cfg
-sudo update-grub
+# The kernel line from "Before you start" (program recording and the BPF security hooks) was added by hand, and may
+# share its file with other settings: it is yours to remove.
+if [ -e /etc/default/grub.d/zz-ima.cfg ]; then
+    echo "/etc/default/grub.d/zz-ima.cfg is left as it is: remove the sealed kernel settings from it, then sudo update-grub" >&2
+fi
 echo "removed. Reboot to end this boot's locks."

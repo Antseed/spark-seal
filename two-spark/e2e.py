@@ -125,7 +125,9 @@ def split_events(buffer):
     return [e for e in parts[:-1] if e.strip()], parts[-1]
 
 def event_data(event):
-    lines = [line[5:].removeprefix(" ") for line in event.split("\n") if line.startswith("data:")]
+    # A field ends at its first colon; a line that is only "data" is a data line with no text.
+    fields = (line.partition(":") for line in event.split("\n"))
+    lines = [value.removeprefix(" ") for name, _, value in fields if name == "data"]
     return "\n".join(lines) if lines else None
 
 def usage_of(data):

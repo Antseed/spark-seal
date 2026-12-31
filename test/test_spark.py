@@ -1,6 +1,6 @@
 """server.py and verify.py end to end on a software TPM (fake_spark.py). With ANTSEED_REPO set to a built
 Antseed checkout, the same evidence is also judged by @antseed/node's verifyPlatformEvidence."""
-import json, os, subprocess, sys, tempfile, threading, time, types, unittest, warnings
+import json, os, resource, socket, subprocess, sys, tempfile, threading, time, types, unittest, warnings
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
 import fake_spark
@@ -30,8 +30,11 @@ def serving_head(test, **kwargs):
 def refs_of(folder=None):
     return {"root": maker.root, "good": json.load(open(os.path.join(folder, "good-boot.json"))) if folder else None}
 
+folders = []  # removed when the tests end
+
 def enroll():
-    folder = tempfile.mkdtemp(prefix="ref-")
+    folders.append(tempfile.TemporaryDirectory(prefix="ref-"))
+    folder = folders[-1].name
     _, _, chip, pcrs, entries = verify.attest("127.0.0.1", refs_of())
     verify.record(folder, refs_of(), chip, pcrs, entries)
     return folder
@@ -174,7 +177,7 @@ class Requests(unittest.TestCase):
 class TwoMachines(unittest.TestCase):
     def pair(self, change_record=lambda record: None, once=False):
         """A head pairing with a second machine, its record of it changed by `change_record`. Returns the head
-        and what each engine was started with."""
+        and what each engine was started with; the machines stay in self.head and self.second."""
         second = Machine(maker, "second")
         listening = second.serve()
         self.addCleanup(listening.server_close)
@@ -188,6 +191,7 @@ class TwoMachines(unittest.TestCase):
         with open(path, "w") as f:
             json.dump(stored, f)
         head = Machine(maker, "head", settings={"peer": "127.0.0.1", "argv": ["x", "serve", "/model"]})
+        self.head, self.second = head, second
         server = head.server
         server.make_key()
         server.PEER = refs_of(record)
@@ -215,6 +219,26 @@ class TwoMachines(unittest.TestCase):
             server, got = self.pair(change, once=True)
             self.assertEqual(got, {})
             self.assertIn("this TPM chip is not the recorded machine's", server.status)
+
+    def test_a_second_machine_that_changed_stops_the_head_before_the_next_prompt(self):
+        server, got = self.pair()
+        self.assertEqual(server.status, "serving")
+        server.engine.append(types.SimpleNamespace(kill=lambda: got.update(killed=True)))
+        asked = []
+        server.EngineConnection = lambda *args, **kwargs: asked.append(1)
+        listening = server.Server(("127.0.0.1", 0), server.Handler)
+        threading.Thread(target=listening.serve_forever, daemon=True).start()
+        self.addCleanup(listening.server_close)
+        self.addCleanup(listening.shutdown)
+        self.second.set_pcr(0, bytes(31) + b"\x01")  # another boot than the recorded one
+        request, _, _ = sealed_request(self.head, {"model": "m", "messages": []})
+        with socket.create_connection(("127.0.0.1", listening.server_address[1]), timeout=30) as s:
+            s.sendall(json.dumps(request).encode() + b"\n")
+            replies = [json.loads(line) for line in s.makefile("rb")]
+        self.assertEqual(replies[-1], {"error": "Refused"})
+        self.assertFalse(server.serving.is_set())
+        self.assertTrue(got["killed"])
+        self.assertEqual(asked, [])
 
     def test_a_record_stays_one_machine_s(self):
         first = Machine(maker, "second")
@@ -281,7 +305,7 @@ class BrokenOff(unittest.TestCase):
 
     def test_a_stream_without_its_done_event_is_never_marked_whole(self):
         # Cut off before it, or ending in a longer event that only has a line reading [DONE].
-        for tail in ("", "data: [DONE]\ndata: and more\n\n", "data: [DONE]\n"):
+        for tail in ("", "data: [DONE]\ndata: and more\n\n", "data: [DONE]\ndata\n\n", "data: [DONE]\n"):
             machine, engine = serving_head(self)
             engine.tail = tail
             replies, data, _, _ = ask(machine, {"model": "m", "messages": [], "stream": True})
@@ -309,17 +333,78 @@ class BrokenOff(unittest.TestCase):
                 finished.set()
         machine.server.check_second = paused
         machine.server.answer = answer
-        machine.server.EngineConnection = lambda *args, **kwargs: tries.append(1) or connect(*args, **kwargs)
+        def connection(*args, **kwargs):
+            made = connect(*args, **kwargs)
+            send = made.request
+            made.request = lambda *sent: tries.append(1) or send(*sent)  # every POST, answered or not
+            return made
+        machine.server.EngineConnection = connection
         request, _, _ = sealed_request(machine, {"model": "m", "messages": []})
         s = send_line(request)
         self.assertTrue(asked.wait(10))
         s.close()
         release.set()  # at once: before the watcher need have looked
         self.assertTrue(finished.wait(10))
+        self.assertEqual(tries, [])
+
+    def test_a_caller_that_closed_only_its_side_for_writing_has_left(self):
+        machine, engine = serving_head(self)
+        asked, release = threading.Event(), threading.Event()
+        machine.server.check_second = lambda: (asked.set(), release.wait(10))
+        request, _, _ = sealed_request(machine, {"model": "m", "messages": []})
+        with send_line(request) as s:
+            self.assertTrue(asked.wait(10))
+            s.shutdown(socket.SHUT_WR)
+            release.set()
+            replies = [json.loads(line) for line in s.makefile("rb")]
+        self.assertEqual(replies, [{"accepted": True}, {"error": "Gone"}])
         self.assertEqual(engine.requests, [])
+
+    def test_watches_a_caller_on_a_descriptor_select_cannot(self):
+        soft, hard = resource.getrlimit(resource.RLIMIT_NOFILE)
+        if soft <= 1500:
+            resource.setrlimit(resource.RLIMIT_NOFILE, (2048, hard))
+            self.addCleanup(resource.setrlimit, resource.RLIMIT_NOFILE, (soft, hard))
+        closed = fake_spark.load_server().closed
+        one, other = socket.socketpair()
+        self.addCleanup(other.close)
+        self.addCleanup(one.close)
+        os.dup2(one.fileno(), 1500)
+        with socket.socket(fileno=1500) as high:
+            self.assertFalse(closed(high))
+            other.close()
+            self.assertTrue(closed(high))
+
+    def test_refuses_a_request_over_the_size_limit_by_name(self):
+        machine, engine = serving_head(self)
+        machine.server.MAX_LINE_BYTES = 4096
+        for size, error in ((4096, "JSONDecodeError"), (4097, "request_too_large")):  # at the limit it is read
+            with socket.create_connection(("127.0.0.1", verify.PORT), timeout=30) as s:
+                s.sendall((b'{"op":"' + b"x" * size)[: size - 1] + b"\n")
+                self.assertEqual(json.loads(s.makefile("rb").readline()), {"error": error})
+        self.assertEqual(engine.requests, [])
+
+    def test_a_stream_cut_short_of_its_declared_length_is_never_marked_whole(self):
+        machine, engine = serving_head(self)
+        engine.short = True
+        replies, data, _, _ = ask(machine, {"model": "m", "messages": [], "stream": True})
+        self.assert_not_whole(replies, data)
 
     def leave_once_asked(self, hold):
         machine, engine = serving_head(self)
+        started, real = threading.Event(), machine.server.EngineConnection
+
+        def connection(*args, **kwargs):
+            made = real(*args, **kwargs)
+            respond = made.getresponse
+
+            def getresponse():
+                response = respond()
+                started.set()  # the headers arrived
+                return response
+            made.getresponse = getresponse
+            return made
+        machine.server.EngineConnection = connection
         setattr(engine, hold, True)
         request, _, _ = sealed_request(machine, {"model": "m", "messages": []})
         s = send_line(request)
@@ -328,7 +413,8 @@ class BrokenOff(unittest.TestCase):
                 break
             time.sleep(0.05)
         self.assertTrue(engine.requests)
-        time.sleep(0.3)
+        if hold == "stall":
+            self.assertTrue(started.wait(5))
         s.close()
         self.assertTrue(engine.dropped.wait(5), "the engine's connection was not closed")
 

@@ -10,8 +10,9 @@
 - A record of a good boot names the machine's TPM chip (`chips`). The head gives its secret only to the second
   machine it has a chip for. **Records made before this are refused: delete them and enroll both machines again.**
 - A sealed boot stops the services and log writers that would change the record.
-- An engine stream that ends without its `[DONE]` event, or a buffered answer cut short, is never marked
-  complete, and a caller that hangs up stops the engine's work.
+- A stream is marked complete only after the engine's `[DONE]` event and every byte it declared. A buffered
+  answer is checked against its declared length, and a successful one must parse as JSON. A caller that hangs
+  up stops the engine's work.
 - `ref/root.cer` is shipped. On the head, `install.sh` checks it and the second machine's record before changing
   anything. `uninstall.sh` leaves a measurement policy changed after the install, and run twice keeps the one it
   restored.

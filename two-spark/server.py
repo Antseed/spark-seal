@@ -28,6 +28,8 @@ FORWARDED = ("messages", "stream", "temperature", "top_p", "top_k", "min_p", "st
 DEFAULT_MAX_TOKENS, MAX_TOKENS = 8192, 32768
 CHECK_MAX_TOKENS, MAX_CHECK_BYTES = 16, 8 * 1024
 MAX_BUFFERED_BYTES = 11 * 1024 * 1024  # sealed it stays under the pool's 15 MiB
+# One request line: the sealed request in base64. A pool relays it to a worker in a frame of at most 16 MiB.
+MAX_LINE_BYTES = 16 * 1024 * 1024 + 64 * 1024
 ADDRESS = re.compile(r"0x[0-9a-fA-F]{40}")
 SETTINGS = {}  # engine.json, read by main()
 ROLE = PEER = key = pub = signing = signing_pub = None
@@ -234,7 +236,9 @@ class Gone(Exception):
 def closed(sock):
     """Whether the other end of `sock` hung up."""
     try:
-        return bool(select.select([sock], [], [], 0)[0]) and not sock.recv(1, socket.MSG_PEEK)
+        readable = select.poll()  # select() cannot watch a descriptor above 1023
+        readable.register(sock, select.POLLIN)
+        return bool(readable.poll(0)) and not sock.recv(1, socket.MSG_PEEK)
     except (OSError, ValueError):
         return True
 
@@ -314,8 +318,9 @@ def run_engine(body, sealer, send, caller):
                     send({"data": b64(part)})
             caller.check()
             tail = sealer.finish(code)
-            # The end record says the answer is whole. An engine that broke off never sent its [DONE] event.
-            if not sealer.complete:
+            # The end record says the answer is whole. An engine that broke off never sent its [DONE] event, or
+            # closed with bytes it declared still to come.
+            if not sealer.complete or response.length:
                 raise ValueError("the engine's stream broke off")
             send({"data": b64(tail)})
         else:
@@ -405,7 +410,13 @@ class Handler(socketserver.StreamRequestHandler):
 
     def handle(self):
         try:
-            req = json.loads(self.rfile.readline(1 << 23))
+            line = self.rfile.readline(MAX_LINE_BYTES + 1)
+            if len(line) > MAX_LINE_BYTES:
+                self.send({"error": "request_too_large"})
+                return
+            if not line.endswith(b"\n"):
+                raise ValueError("unterminated request")
+            req = json.loads(line)
             if req["op"] == "e2e" and ROLE == "head":
                 answer(req, self.send, self.connection)
                 return
