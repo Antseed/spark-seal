@@ -1,24 +1,29 @@
-"""Buyer side. Sends a prompt only after the Spark proves, through its TPM, that it is sealed.
-  verify.py [--ref DIR] enroll HOST          record what a good boot looks like, in DIR (default ref/)
+"""Buyer side. Sends a prompt only after the Spark proves, through its TPM, that it is sealed, on a chip the
+record names.
+  verify.py [--ref DIR] enroll HOST          record what a good boot looks like, in DIR/good-boot.json
+                                             (default ref/), the reference format of @antseed/node's
+                                             verifyPlatformEvidence
   verify.py [--ref DIR] run HOST "prompt" n  check, then talk to it encrypted
   verify.py status HOST                      why the head is not serving yet (not authenticated)
 The head's service imports this file to check the second machine."""
-import base64, fnmatch, hashlib, hmac, json, os, socket, struct, sys, datetime
+import base64, collections, contextlib, datetime, fnmatch, hashlib, hmac, json, os, select, socket, struct, sys, time
 from cryptography import x509
-from cryptography.hazmat.primitives import hashes, serialization
+from cryptography.hazmat.primitives import hashes
 from cryptography.hazmat.primitives.asymmetric import ec, padding
-from cryptography.hazmat.primitives.asymmetric.x25519 import X25519PrivateKey, X25519PublicKey
 from cryptography.hazmat.primitives.ciphers import Cipher, algorithms, modes
-from cryptography.hazmat.primitives.ciphers.aead import AESGCM
-from cryptography.hazmat.primitives.kdf.hkdf import HKDF
 
 HERE = os.path.dirname(os.path.abspath(__file__))
+sys.path.insert(0, HERE)
+import e2e
+from e2e import b64
 REF = os.path.join(HERE, "ref")
+PORT = 8898
+CONNECT_SECONDS = 5  # to reach the service: it is on this network or it is down, and a caller may be waiting
+PROTOCOL = 3  # of the service's JSON lines: every request names it, and the service refuses any other
 PCRS = [0, 2, 4, 7, 8, 9, 10, 12, 14, 15]
 # Files whose content legitimately differs between boots. Only reading them is excused, never executing.
 DATA = ("/var/*", "/run/*", "/etc/cups/printers.conf", "/etc/cups/subscriptions.conf",
         "/root/var/lib/plymouth/boot-duration", "/tmp/syscheck-mountpoint-*/canary.txt", "/tmp/tf-p2p-*/nccl.log")
-b64 = lambda b: base64.b64encode(b).decode()
 un = base64.b64decode
 sha = lambda b: hashlib.sha256(b).digest()
 tpm2b = lambda b: struct.pack(">H", len(b)) + b
@@ -29,32 +34,129 @@ class Refused(Exception):
 def refuse(why):
     raise Refused(why)
 
-def call(host, req, timeout=600):
-    with socket.create_connection((host, 8898), timeout=timeout) as s:
-        s.sendall(json.dumps(req).encode() + b"\n")
-        reply = json.loads(s.makefile("rb").readline())
+MAX_REPLY_BYTES = 64 * 1024 * 1024  # one reply line: evidence with a program log of a few MB
+
+def writable(sock, seconds):
+    """Whether `sock` finished connecting within `seconds`."""
+    waiting = select.poll()  # select() cannot take a descriptor above 1023
+    waiting.register(sock, select.POLLOUT)
+    return bool(waiting.poll(seconds * 1000))
+
+def connect(host, waiter=None):
+    """A connection to the service, within CONNECT_SECONDS. A `waiter` that left ends the attempt at once:
+    nothing else is waiting on it."""
+    family, kind, proto, _, address = socket.getaddrinfo(host, PORT, type=socket.SOCK_STREAM)[0]
+    s = socket.socket(family, kind, proto)
+    try:
+        s.setblocking(False)
+        s.connect_ex(address)
+        deadline = time.monotonic() + CONNECT_SECONDS
+        while not writable(s, 0.1):
+            if waiter and waiter.left():
+                raise ConnectionAbortedError("whoever waited on this connection left")
+            if time.monotonic() > deadline:
+                raise TimeoutError("the service could not be reached")
+        error = s.getsockopt(socket.SOL_SOCKET, socket.SO_ERROR)
+        if error:
+            raise OSError(error, os.strerror(error))
+        s.setblocking(True)
+        return s
+    except BaseException:
+        s.close()
+        raise
+
+@contextlib.contextmanager
+def connected(host, timeout, waiter):
+    """A connection to the service that `waiter` (a server.Caller, or nobody) is told of, so it can close it."""
+    with connect(host, waiter) as s:
+        s.settimeout(timeout)
+        if waiter:
+            waiter.hold(s)
+        try:
+            yield s
+        finally:
+            if waiter:
+                waiter.hold(None)
+
+@contextlib.contextmanager
+def exchange(host, req, timeout=600, waiter=None):
+    """Sends one request line to the service and gives its reply lines, each read within `timeout` of the last."""
+    with connected(host, timeout, waiter) as s:
+        s.sendall(json.dumps(dict(req, v=PROTOCOL)).encode() + b"\n")
+        with s.makefile("rb") as replies:
+            yield replies
+
+def reply_line(s, seconds):
+    """One reply line, within `seconds` in all: a service that sends a byte now and then is not waited on longer
+    than one that sends nothing."""
+    deadline, parts, size = time.monotonic() + seconds, [], 0
+    while True:
+        left = deadline - time.monotonic()
+        if left <= 0:
+            raise TimeoutError("the reply took too long")
+        s.settimeout(left)
+        part = s.recv(1 << 20)
+        if not part:
+            raise ConnectionError("the reply was cut off")
+        parts.append(part)
+        size += len(part)
+        if size > MAX_REPLY_BYTES:
+            raise ValueError("the reply is too large")
+        if b"\n" in part:
+            return b"".join(parts).split(b"\n", 1)[0]
+
+def call(host, req, timeout=600, waiter=None):
+    """One request and its one reply line, the whole of it within `timeout` seconds once connected."""
+    with connected(host, timeout, waiter) as s:
+        s.sendall(json.dumps(dict(req, v=PROTOCOL)).encode() + b"\n")
+        reply = json.loads(reply_line(s, timeout))
+    if reply.get("error") == "unsupported_version":
+        refuse(f"the service speaks protocol {reply.get('v')}, this verifier {PROTOCOL}: update both together")
     if "error" in reply:
         refuse("server error " + reply["error"])
     return reply
 
 def load_refs(folder):
-    """The maker's certificates and, once enrolled, the record of a good boot. The head loads them before READY."""
-    cert = lambda n: x509.load_der_x509_certificate(open(os.path.join(folder, n), "rb").read())
+    """The maker's root and, once enrolled, the record of a good boot. The head loads them before READY."""
+    root = os.path.join(folder, "root.cer")
+    if not os.path.exists(root):
+        root = os.path.join(HERE, "ref", "root.cer")
     path = os.path.join(folder, "good-boot.json")
     good = json.load(open(path)) if os.path.exists(path) else None
-    return {"leaf": cert("leaf.cer"), "root": cert("root.cer"), "good": good}
+    if good is not None and ("bootPcrs" not in good or not good.get("chips") or any(len(f) != 3 for f in good.get("files", []))):
+        refuse(path + " is in the old format: delete it and enroll again")
+    return {"root": x509.load_der_x509_certificate(open(root, "rb").read()), "good": good}
 
-def chip_key(der, refs):
-    """The TPM's factory key, accepted only if the certificate chains to the chip maker."""
-    der = der[: int.from_bytes(der[2:4], "big") + 4]
-    cert = x509.load_der_x509_certificate(der)
-    leaf, root = refs["leaf"], refs["root"]
+def valid_now(cert):
+    now = datetime.datetime.now(datetime.timezone.utc)
+    # Ubuntu 24.04 ships a cryptography without the *_utc properties.
+    start = getattr(cert, "not_valid_before_utc", None) or cert.not_valid_before.replace(tzinfo=datetime.timezone.utc)
+    end = getattr(cert, "not_valid_after_utc", None) or cert.not_valid_after.replace(tzinfo=datetime.timezone.utc)
+    return start - datetime.timedelta(minutes=1) <= now <= end
+
+def is_ca(cert):
     try:
-        cert.verify_directly_issued_by(leaf)
-        leaf.verify_directly_issued_by(root)
+        return cert.extensions.get_extension_for_class(x509.BasicConstraints).value.ca
+    except x509.ExtensionNotFound:
+        return False
+
+def endorsement(der):
+    """(certificate, chip id) of the TPM's factory certificate, without the padding NV storage may add. The chip
+    id is the SHA-256 of the certificate: what a record names to mean this machine and no other."""
+    der = der[: int.from_bytes(der[2:4], "big") + 4]
+    return x509.load_der_x509_certificate(der), sha(der).hex()
+
+def verify_chip_certificate(cert, intermediate, refs):
+    """Accepts the factory certificate only if it chains, through the intermediate the machine sent, to the chip
+    maker's root held here. That shows a real TPM of the maker, not which machine it is in: see judge()."""
+    middle, root = x509.load_der_x509_certificate(intermediate), refs["root"]
+    try:
+        cert.verify_directly_issued_by(middle)
+        middle.verify_directly_issued_by(root)
+        if is_ca(cert) or not is_ca(middle) or not all(map(valid_now, (cert, middle, root))):
+            raise ValueError
     except Exception:
         refuse("the TPM certificate is not from the chip maker")
-    return cert.public_key()
 
 def kdfa(key, label, context, bits):
     return hmac.new(key, struct.pack(">I", 1) + label + b"\0" + context + struct.pack(">I", bits), hashlib.sha256).digest()[: bits // 8]
@@ -106,71 +208,145 @@ def check_quote(ak, reply, nonce):
     selected = [i for i in range(24) if mask >> i & 1]
     if selected != PCRS:
         refuse("unexpected PCR selection")
-    if r.sized() != sha(b"".join(bytes.fromhex(reply["pcrs"][str(i)]) for i in selected)):
+    if r.sized() != pcr_digest(reply["pcrs"], selected):
         refuse("PCR values do not match the signed quote")
     return reply["pcrs"]
 
+def pcr_digest(pcrs, selected=PCRS):
+    """What a quote signs of the PCR values (hex, by register number as text): their hash, in register order."""
+    return sha(b"".join(bytes.fromhex(pcrs[str(i)]) for i in selected))
+
+def key_measurement(service_key, signing_key):
+    """What PCR 15 is extended with at boot: the keys this boot made."""
+    return sha(service_key + signing_key)
+
 def check_log(text, pcrs):
     """Recompute every entry from its file hash and path, so neither can be edited.
-    PCR 12 holds what was executed, PCR 10 what was only read."""
+    PCR 12 holds what was executed, PCR 10 what was only read. A violation (a file open for writing while it
+    was measured) covers neither path nor digest, so none is accepted, as in Antseed's verifier."""
     running = {10: bytes(32), 12: bytes(32)}
-    matched = {10: False, 12: pcrs["12"] == "0" * 64}
-    entries = []
+    matched = {10: False, 12: pcrs["12"] == "0" * 64}  # nothing executed was recorded: judge() says so
+    entries, violations = [], []
     for line in text.splitlines():
-        index, template, _, digest, path = line.split(" ", 4)
+        index, template, _, digest, path = line.lstrip().split(" ", 4)
         index = int(index)
+        if index not in running:
+            refuse("unexpected log register")
         algorithm, value = digest.split(":")
         value = bytes.fromhex(value)
         field = algorithm.encode() + b":\0" + value
         name = path.encode() + b"\0"
         computed = sha(struct.pack("<I", len(field)) + field + struct.pack("<I", len(name)) + name)
         violation = set(template) == {"0"}
-        if violation and index == 12:  # a program changed while it was in use: what ran is unknown
-            refuse("a program was changed while in use: " + path)
-        if not violation and computed.hex() != template:
+        if violation:
+            violations.append(path)
+        elif computed.hex() != template:
             refuse("log entry edited: " + path)
-        if index not in running:
-            refuse("unexpected log register")
         running[index] = sha(running[index] + (b"\xff" * 32 if violation else computed))
         matched[index] = matched[index] or running[index].hex() == pcrs[str(index)]
-        entries.append((path, "violation" if violation else digest, index == 12))
+        entries.append((path, digest, index == 12))
     if not all(matched.values()):
         refuse("the program log does not match the TPM")
+    if violations:
+        refuse("measurement violations (files open for writing while measured): " + ", ".join(sorted(set(violations))))
     return entries
 
-def attest(host, refs):
-    identity = call(host, {"op": "identity"})
-    ak, name = attestation_key(un(identity["ak_pub"]))
+def evidence(host, refs, timeout=600, waiter=None):
+    """The machine's answer to a fresh challenge: the PlatformEvidence of @antseed/node."""
+    identity = call(host, {"op": "identity"}, timeout, waiter)
+    ak, name = attestation_key(un(identity["akPublic"]))
     secret, nonce = os.urandom(32), os.urandom(32)
-    reply = call(host, {"op": "attest", "nonce": nonce.hex(),
-                        "credential": b64(make_credential(chip_key(un(identity["ek_cert"]), refs), name, secret))})
+    # The intermediate is checked against the root after the answer; the EK is only used to wrap the secret.
+    cert, chip = endorsement(un(identity["ekCertificate"]))
+    reply = call(host, {"op": "attest", "nonce": nonce.hex(), "credential": b64(make_credential(cert.public_key(), name, secret))},
+                 timeout, waiter)
+    verify_chip_certificate(cert, un(reply["intermediateCertificate"]), refs)
     if un(reply["secret"]) != secret:
         refuse("the signing key is not inside the certified chip")
     pcrs = check_quote(ak, reply, nonce)
-    entries = check_log(reply["ima"], pcrs)
-    pub = un(reply["key"])
-    if pcrs["15"] != sha(bytes(32) + sha(pub)).hex():
-        refuse("this is not the key recorded at boot")
-    return pub, pcrs, entries
+    return reply, chip, pcrs
+
+AttestedBoot = collections.namedtuple("AttestedBoot", "service_key signing_key chip pcrs entries")
+
+def attest(host, refs, timeout=600, waiter=None):
+    """What a machine that answered a fresh challenge showed."""
+    reply, chip, pcrs = evidence(host, refs, timeout, waiter)
+    entries = check_log(reply["imaLog"], pcrs)
+    pub, signing = bytes.fromhex(reply["serviceKey"]), bytes.fromhex(reply["signingKey"])
+    e2e.public_key(pub)
+    e2e.public_key(signing)
+    if pcrs["15"] != sha(bytes(32) + key_measurement(pub, signing)).hex():
+        refuse("these are not the keys recorded at boot")
+    return AttestedBoot(pub, signing, chip, pcrs, entries)
+
+def require_programs_recorded(pcrs):
+    """PCR 12 holds what was executed: empty, the IMA policy was not loaded, and the log says nothing."""
+    if pcrs["12"] == "0" * 64:
+        refuse("programs were not recorded: the IMA policy was not loaded")
 
 def boot_of(pcrs):
     return {i: pcrs[i] for i in ("0", "2", "4", "7", "8", "9", "14")}
 
-def judge(pcrs, entries, refs):
-    """The boot is the recorded one, and nothing ran or was read by root that the record lacks."""
+def judge(boot, refs):
+    """The machine is one the record names, its boot is the recorded one, and nothing ran or was read by root that
+    the record lacks. Anyone can write a good boot's values into a TPM module of their own, so a record that names
+    no chip accepts no machine."""
+    chip, pcrs, entries = boot.chip, boot.pcrs, boot.entries
     good = refs["good"]
     if not good:
         refuse("no record of a good boot")
-    if pcrs["12"] == "0" * 64:
-        refuse("programs were not recorded: the IMA policy was not loaded")
+    if chip not in good.get("chips", []):
+        refuse(f"this TPM chip is not the recorded machine's: {chip}")
+    require_programs_recorded(pcrs)
+    if set(good["bootPcrs"].get("9", "0")) == {"0"}:
+        refuse("the record measured no initrd (PCR 9)")
     for i, value in boot_of(pcrs).items():
-        if good["boot"].get(i) != value:
+        if good["bootPcrs"].get(i) != value:
             refuse(f"firmware or kernel changed (PCR {i})")
-    # Anything executed must be known. So must anything read, except data under /var and /run.
+    # Anything executed must be known. So must anything read, except the record's data paths.
     unknown = sorted((p, d, x) for p, d, x in set(entries) - {tuple(f) for f in good["files"]}
-                     if x or p.startswith("/run/sealed-code/") or not any(fnmatch.fnmatch(p, data) for data in DATA))
+                     if x or p.startswith("/run/sealed-code/") or not any(fnmatch.fnmatchcase(p, data) for data in good["dataPaths"]))
     if unknown:
         refuse(f"{len(unknown)} unexpected programs or files, e.g. " + ", ".join(p for p, _, _ in unknown[:6]))
+
+def record(folder, refs, boot):
+    """Adds this boot to the record: {chips, bootPcrs, files: [[path, digest, executed]], dataPaths}. A record is
+    of one machine: its chip is fixed by the first boot recorded."""
+    chip, pcrs, entries = boot.chip, boot.pcrs, boot.entries
+    chips = (refs["good"] or {}).get("chips") or [chip]
+    if chip not in chips:
+        refuse(f"the record is of another TPM chip than this one ({chip}): delete it to record this machine")
+    # A boot judge() could never accept is not recorded: it would replace a record that works.
+    require_programs_recorded(pcrs)
+    if set(pcrs["9"]) == {"0"}:
+        refuse("this boot measured no initrd (PCR 9)")
+    os.makedirs(folder, exist_ok=True)
+    files = set(entries) | {tuple(f) for f in (refs["good"] or {}).get("files", [])}
+    with open(os.path.join(folder, "good-boot.json"), "w") as out:
+        # The excused paths are chosen once: a record narrowed by hand stays narrowed, even to nothing.
+        data = (refs["good"] or {}).get("dataPaths", list(DATA))
+        json.dump({"chips": chips, "bootPcrs": boot_of(pcrs), "files": sorted(files), "dataPaths": data}, out)
+    return len(files)
+
+def ask(host, pub, prompt, limit):
+    """One sealed chat request straight to the service, as a pool worker would relay it."""
+    worker = "0x" + "00" * 19 + "01"  # any address: the service has no identity of its own
+    body = {"model": "sealed", "messages": [{"role": "user", "content": prompt}], "max_tokens": limit}
+    sealed, bases = e2e.seal_request(body, [(worker, pub)])
+    status, data = None, bytearray()
+    with exchange(host, {"op": "e2e", "worker": worker, "key": pub.hex(), "body": b64(sealed)}) as replies:
+        for line in replies:
+            reply = json.loads(line)
+            if "error" in reply:
+                refuse("server error " + reply["error"])
+            status = reply.get("status", status)
+            data.extend(un(reply.get("data", "")))
+            if reply.get("end"):
+                plain = e2e.open_body(data, status, bases)
+                if status != 200:
+                    refuse(f"the engine refused the request ({status})")  # its error need not be JSON
+                return json.loads(plain)["choices"][0]["message"]["content"]
+    refuse("the answer was cut off")
 
 def main():
     args, folder = sys.argv[1:], REF
@@ -180,26 +356,16 @@ def main():
     if mode == "status":
         print(call(host, {"op": "status"})["status"])
         return
-    refs = load_refs(folder)
-    pub, pcrs, entries = attest(host, refs)
-    if mode == "enroll":
-        path = os.path.join(folder, "good-boot.json")
-        files = set(entries) | {tuple(f) for f in (refs["good"] or {}).get("files", [])}
-        json.dump({"boot": boot_of(pcrs), "files": sorted(files)}, open(path, "w"))
-        print(f"enrolled: {len(files)} programs and files")
-        return
-    if mode != "run":
+    if mode not in ("enroll", "run"):
         refuse("unknown mode " + mode)
-    judge(pcrs, entries, refs)
-    print(f"VERIFIED: real TPM, expected boot, {len(entries)} log entries all expected, key recorded at boot")
-
-    mine = X25519PrivateKey.generate()
-    okm = HKDF(algorithm=hashes.SHA256(), length=64, salt=None, info=b"sealed-v1").derive(mine.exchange(X25519PublicKey.from_public_bytes(pub)))
-    prompt = args[2] if len(args) > 2 else "Say hello in one sentence."
-    limit = int(args[3]) if len(args) > 3 else 300
-    box = AESGCM(okm[:32]).encrypt(bytes(12), json.dumps({"messages": [{"role": "user", "content": prompt}], "max_tokens": limit}).encode(), None)
-    reply = call(host, {"op": "chat", "key": b64(mine.public_key().public_bytes(serialization.Encoding.Raw, serialization.PublicFormat.Raw)), "box": b64(box)})
-    print(json.loads(AESGCM(okm[32:]).decrypt(bytes(12), un(reply["box"]), None))["content"])
+    refs = load_refs(folder)
+    boot = attest(host, refs)
+    if mode == "enroll":
+        print(f"enrolled TPM chip {boot.chip}: check it is this machine's. {record(folder, refs, boot)} programs and files")
+        return
+    judge(boot, refs)
+    print(f"VERIFIED: real TPM, expected boot, {len(boot.entries)} log entries all expected, keys recorded at boot")
+    print(ask(host, boot.service_key, args[2] if len(args) > 2 else "Say hello in one sentence.", int(args[3]) if len(args) > 3 else 300))
 
 if __name__ == "__main__":
     try:

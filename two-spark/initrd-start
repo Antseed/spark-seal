@@ -43,6 +43,36 @@ TimeoutStartSec=90
 UNIT
 ln -s ../sealed.service $dir/$link/sealed.service
 
+# A sealed boot starts nothing that would run programs or change files after the record was made: scheduled
+# jobs, package updates, a desktop, containers, text logs. Everything here is in /run, so a boot without this
+# script (sealed.off, or after uninstall.sh) has them all back.
+for unit in cron.service anacron.service anacron.timer apt-daily.service apt-daily.timer apt-daily-upgrade.service \
+    apt-daily-upgrade.timer unattended-upgrades.service dpkg-db-backup.timer logrotate.timer man-db.timer \
+    motd-news.timer fwupd-refresh.timer apport.service snapd.service snapd.socket display-manager.service \
+    gdm.service gdm3.service docker.service docker.socket containerd.service rsyslog.service syslog.socket; do
+    ln -s /dev/null $dir/$unit
+done
+
+# A file that is open for writing while root reads it is logged as a violation, which the check refuses. So
+# nothing is left out of the measurement; instead these files are not written.
+# utmp (who is logged in): writers skip a character device.
+mkdir -p /run/tmpfiles.d
+echo 'L+ /run/utmp - - - - /dev/null' > /run/tmpfiles.d/00-sealed.conf
+# The login banner: /run/motd.dynamic is rewritten at every login. The filtered copies cover the originals.
+mkdir -p /run/sealed-pam
+for name in sshd login; do
+    pam="${rootmnt}/etc/pam.d/$name"
+    [ -f "$pam" ] && [ ! -L "$pam" ] || continue
+    sed '/pam_motd\.so/d' "$pam" > /run/sealed-pam/$name && [ -s /run/sealed-pam/$name ] &&
+        chmod 644 /run/sealed-pam/$name && mount -o bind /run/sealed-pam/$name "$pam"
+done
+# Journal files. Only when enforcing, so the first, debugging boot keeps its journal; afterwards
+# `verify.py status HOST` says where the service is, and `sudo dmesg` has what was printed.
+if [ -e /run/sealed-code/enforce ]; then
+    mkdir -p /run/systemd/journald.conf.d
+    printf '[Journal]\nStorage=none\nForwardToKMsg=yes\nMaxLevelKMsg=info\n' > /run/systemd/journald.conf.d/zz-sealed.conf
+fi
+
 # The system must boot the real init, or the unit above is never read.
 if [ -e /run/sealed-code/enforce ] && [ "$(chroot "${rootmnt}" readlink -f /sbin/init)" != /usr/lib/systemd/systemd ]; then
     reboot -f
