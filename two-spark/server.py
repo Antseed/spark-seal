@@ -202,8 +202,8 @@ def stop(why):
         process.kill()
 
 def wait_ready():
-    """Until the engine answers. It need not exit when the second machine restarts while it loads, so that is
-    looked for here; anything else the second shows is judged by the check that follows."""
+    """Until the engine answers. It need not exit when the second machine restarts or changes while it loads,
+    so the second is checked here too, and a refusal ends the wait."""
     looked = time.monotonic()
     while True:
         if engine[0].poll() is not None:
@@ -218,10 +218,12 @@ def wait_ready():
         if time.monotonic() - looked >= LOAD_CHECK_SECONDS:
             try:
                 check_second(REPAIR_PAUSE)
-            except Rebooted:
+            except verify.ServiceError:
+                pass
+            except verify.Refused:
                 raise
             except Exception:
-                pass
+                pass  # not answering
             looked = time.monotonic()
         time.sleep(5)
 

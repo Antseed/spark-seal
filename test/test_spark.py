@@ -516,6 +516,16 @@ class TwoMachines(unittest.TestCase):
         with self.assertRaises(server.Rebooted):
             self.wait_ready()
 
+    def test_a_second_machine_refused_while_the_engine_loads_ends_the_wait(self):
+        server, _ = self.pair()
+        server.engine.append(types.SimpleNamespace(poll=lambda: None, kill=lambda: None))
+        server.EngineConnection = lambda *args, **kwargs: (_ for _ in ()).throw(OSError("still loading"))
+        server.LOAD_CHECK_SECONDS = 0
+        server.time = types.SimpleNamespace(sleep=lambda seconds: None, monotonic=time.monotonic)
+        self.second.set_pcr(0, bytes(31) + b"\x01")
+        with self.assertRaisesRegex(server.verify.Refused, "firmware or kernel changed"):
+            self.wait_ready()
+
     def test_a_second_machine_that_restarted_into_another_boot_stops_the_head(self):
         server, secrets, _ = self.pair_while_the_second_restarts(lambda second: second.set_pcr(0, bytes(31) + b"\x01"))
         self.assertFalse(server.serving.is_set())
