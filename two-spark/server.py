@@ -165,6 +165,12 @@ def require_same_engine(entries):
 class Rebooted(verify.Refused):
     """The second machine passes, but it is another boot than the one that holds the secret."""
 
+class SecretNotTaken(verify.Refused):
+    """The second machine answered the secret with an error: it may no longer be the boot that was checked."""
+
+REPAIR_SECONDS = 600  # how long a second machine that stopped answering has to come back restarted
+REPAIR_PAUSE = 10
+
 def check_second(timeout=600, waiter=None):
     """Fresh TPM evidence from the second machine, judged by the record that came in this initrd: its chip must
     be the one recorded. Once the secret is sent, it must still be the same boot: the same key. `waiter` (a
@@ -179,7 +185,10 @@ def check_second(timeout=600, waiter=None):
 def send_secret(peer_point, secret):
     mine = e2e.generate_key()
     box = secret_box(mine.exchange(ec.ECDH(), e2e.public_key(peer_point))).encrypt(bytes(12), secret, None)
-    verify.call(SETTINGS["peer"], {"op": "secret", "key": b64(e2e.point(mine)), "box": b64(box)})
+    try:
+        verify.call(SETTINGS["peer"], {"op": "secret", "key": b64(e2e.point(mine)), "box": b64(box)})
+    except verify.Refused as why:
+        raise SecretNotTaken(str(why)) from why
 
 stopping = threading.Lock()
 stopped = []  # why, once: the first reason is the one an operator has to fix
@@ -211,16 +220,27 @@ def wait_ready():
         time.sleep(5)
 
 def rebooted_clean(error):
-    """Whether pairing failed only because the second machine restarted: its new boot passes the same checks as
-    the first. Any other refusal is final."""
-    if isinstance(error, verify.Refused):
-        return isinstance(error, Rebooted)
-    try:
-        check_second()
-    except Rebooted:
+    """Retry only if the original error or a follow-up check reports Rebooted.
+
+    Rebooted means the second machine passed verification with a different boot key. Other refusals are final.
+    After any other error, or a secret it did not take, the checks repeat for REPAIR_SECONDS: a second machine
+    that is restarting does not answer, and one still shutting down answers as the old boot.
+    """
+    if isinstance(error, Rebooted):
         return True
-    except Exception:
+    if isinstance(error, verify.Refused) and not isinstance(error, SecretNotTaken):
         return False
+    deadline = time.monotonic() + REPAIR_SECONDS
+    while time.monotonic() < deadline:
+        try:
+            check_second(REPAIR_PAUSE)
+        except Rebooted:
+            return True
+        except verify.Refused:
+            return False
+        except Exception:
+            pass  # not answering
+        time.sleep(REPAIR_PAUSE)
     return False
 
 def pair(listener):
