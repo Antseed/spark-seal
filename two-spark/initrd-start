@@ -53,7 +53,8 @@ for unit in cron.service anacron.service apt-daily.service apt-daily-upgrade.ser
 done
 # Every timer, by name: timers.target does not start them all, and one that fires after the record was made
 # (the weekly fstrim) runs programs the record lacks.
-for timer in "${rootmnt}"/usr/lib/systemd/system/*.timer "${rootmnt}"/etc/systemd/system/*.timer; do
+for timer in "${rootmnt}"/usr/lib/systemd/system/*.timer "${rootmnt}"/usr/local/lib/systemd/system/*.timer \
+    "${rootmnt}"/etc/systemd/system/*.timer; do
     [ -e "$timer" ] || [ -L "$timer" ] || continue
     ln -sf /dev/null "$dir/${timer##*/}"
 done
