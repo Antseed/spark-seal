@@ -15,7 +15,8 @@
 - The service holds at most 32 sealed requests at once and answers `busy` past that. It holds at most 40
   connections, closing one past that unread, and gives a request line 120 seconds to arrive.
 - A caller that leaves while its request waits on a check of the second machine ends that check, and such a
-  check waits at most 60 seconds on each exchange.
+  check reaches the second machine within 5 seconds and then uses a 60-second socket timeout. A stream event
+  over 4 MiB ends the answer unsigned.
 - An event after a stream's `[DONE]` ends the answer without a receipt, so a late usage report cannot raise
   what a finished answer is owed.
 - `verify.py enroll` refuses a boot that measured no initrd (PCR 9) or recorded no programs, and leaves the

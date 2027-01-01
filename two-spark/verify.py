@@ -18,6 +18,7 @@ import e2e
 from e2e import b64
 REF = os.path.join(HERE, "ref")
 PORT = 8898
+CONNECT_SECONDS = 5  # to reach the service: it is on this network or it is down, and a caller may be waiting
 PROTOCOL = 3  # of the service's JSON lines: every request names it, and the service refuses any other
 PCRS = [0, 2, 4, 7, 8, 9, 10, 12, 14, 15]
 # Files whose content legitimately differs between boots. Only reading them is excused, never executing.
@@ -37,7 +38,8 @@ def refuse(why):
 def exchange(host, req, timeout=600, watch=None):
     """Sends one request line to the service and gives its reply lines. `watch` is told the connection, so
     whoever waits on the answer can close it."""
-    with socket.create_connection((host, PORT), timeout=timeout) as s:
+    with socket.create_connection((host, PORT), timeout=min(timeout, CONNECT_SECONDS)) as s:
+        s.settimeout(timeout)
         if watch:
             watch(s)
         try:

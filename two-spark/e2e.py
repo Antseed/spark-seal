@@ -122,6 +122,8 @@ def open_request(body, worker, key):
         raise ValueError("inner and outer model differ")
     return inner, len(plaintext), base, request_context(envelope, ciphertext)
 
+MAX_EVENT_CHARS = 4 * 1024 * 1024  # one SSE event of an answer; a token's delta is a few hundred
+
 def split_events(buffer):
     parts = buffer.replace("\r\n", "\n").split("\n\n")
     return [e for e in parts[:-1] if e.strip()], parts[-1]
@@ -187,6 +189,9 @@ class ResponseSealer:
 
     def push(self, chunk, status):
         events, self.buffer = split_events(self.buffer + self.decoder.decode(chunk))
+        # An event that never ends would be held here, in locked memory, for as long as the engine sends.
+        if len(self.buffer) > MAX_EVENT_CHARS or any(len(event) > MAX_EVENT_CHARS for event in events):
+            raise ValueError("the engine sent an event over the size limit")
         return "".join(self._event(e, status) for e in events).encode()
 
     def finish(self, status):

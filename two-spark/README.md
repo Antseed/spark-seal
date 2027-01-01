@@ -197,6 +197,7 @@ boot still covers `/etc/pam.d/sshd` and `login`: boot with `sealed.off`, or unin
 - Stop enforcing, keep the service: `sudo rm /etc/sealed-enforce && sudo update-initramfs -u && sudo reboot`.
 - Remove everything: run `./uninstall.sh`. It drops the initrd parts for every kernel and the installed files.
   If the IMA policy in place is still the one `install.sh` wrote, it restores the earlier one or removes it.
+  After an upgrade from an install that did not record what was there before, it leaves the policy and says so.
   The kernel line is yours: take the sealed settings out by hand, run `sudo update-grub`, then reboot.
   `/opt/sealed-tp2` and the models stay.
 - A boot that loops: rescue with `sealed.off` (above), then either of these.

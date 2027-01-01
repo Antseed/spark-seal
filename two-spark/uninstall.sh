@@ -17,6 +17,9 @@ if [ -n "$ours" ] && [ "$now" = "$ours" ]; then
         sudo mv /etc/ima/ima-policy.before-sealed /etc/ima/ima-policy
     elif [ -e /etc/ima/ima-policy.created-by-sealed ]; then
         sudo rm -f /etc/ima/ima-policy
+    else
+        # An install from before these markers existed did not record whether a policy was there first.
+        echo "/etc/ima/ima-policy is the sealed one, from an install that did not record what was there before: left in place, remove it by hand if it was not yours" >&2
     fi
     sudo rm -f /etc/ima/ima-policy.sealed-sha256 /etc/ima/ima-policy.created-by-sealed
 elif [ -e /etc/ima/ima-policy.before-sealed ] || [ -e /etc/ima/ima-policy.created-by-sealed ]; then

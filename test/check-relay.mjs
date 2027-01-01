@@ -1,7 +1,7 @@
 // Antseed's own pool worker client relays one sealed request to a running service, with the connection
 // lifecycle a worker has: one request line, then its side kept open until the answer ends.
 //   node test/check-relay.mjs PORT ANTSEED_REPO < {worker, key, check, body (base64 sealed request)}
-// Prints {serving, events, data (base64 sealed answer)}.
+// Prints {serving, events (every one, in order), data (base64 sealed answer)}.
 import { readFileSync } from 'node:fs';
 import { poolWorkerModule } from './antseed.mjs';
 
@@ -17,4 +17,4 @@ for await (const event of service.serve({ worker, key, check, body: Buffer.from(
   events.push(event.type === 'start' ? `start ${event.status} ${event.contentType}` : event.type);
   if (event.type === 'data') data.push(Buffer.from(event.data));
 }
-console.log(JSON.stringify({ serving, events: [...new Set(events)], data: Buffer.concat(data).toString('base64') }));
+console.log(JSON.stringify({ serving, events, data: Buffer.concat(data).toString('base64') }));

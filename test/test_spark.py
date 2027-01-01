@@ -164,20 +164,22 @@ class Protocol(unittest.TestCase):
 
     def test_holds_no_more_connections_than_its_limit_and_reads_nothing_of_the_rest(self):
         machine, _ = serving_head(self)
-        machine.listening.places = threading.BoundedSemaphore(2)
-        before = threading.active_count()
+        listening = machine.listening
+        listening.places = threading.BoundedSemaphore(2)
+        started, handle = [], listening.process_request_thread  # this server's handlers, whatever else runs
+        listening.process_request_thread = lambda *args: (started.append(1), handle(*args))
         idle = [socket.create_connection(("127.0.0.1", verify.PORT), timeout=15) for _ in range(2)]  # send nothing
         for s in idle:
             self.addCleanup(s.close)
         for _ in range(100):
-            if threading.active_count() == before + 2:
+            if len(started) == 2:
                 break
             time.sleep(0.05)
-        self.assertEqual(threading.active_count(), before + 2)
+        self.assertEqual(len(started), 2)
         for _ in range(6):  # past the limit: closed at once, with no thread and nothing read
             with socket.create_connection(("127.0.0.1", verify.PORT), timeout=15) as s:
                 self.assertEqual(s.recv(1), b"")
-        self.assertEqual(threading.active_count(), before + 2)
+        self.assertEqual(len(started), 2)
         idle[0].close()  # a place is free again
         for _ in range(100):
             try:
@@ -216,7 +218,10 @@ class Protocol(unittest.TestCase):
                                   input=json.dumps(request), capture_output=True, text=True, timeout=60)
             self.assertEqual(done.returncode, 0, done.stderr)
             relayed = json.loads(done.stdout)
-            self.assertEqual((relayed["serving"], relayed["events"]), (True, ["accepted", f"start 200 {kind}", "data"]))
+            # One acceptance, one start, then only data: a second start would not show in the bytes.
+            events = relayed["events"]
+            self.assertEqual((relayed["serving"], events[:2]), (True, ["accepted", f"start 200 {kind}"]))
+            self.assertEqual(set(events[2:]), {"data"})
             data = e2e.un(relayed["data"])
             plain = e2e.open_stream(data, 200, bases) if stream else e2e.open_body(data, 200, bases).decode()
             self.assertIn('"content":', plain.replace(": ", ":"))
@@ -559,15 +564,16 @@ class BrokenOff(unittest.TestCase):
         limit = machine.server.MAX_BODY_BYTES
         self.assertEqual(limit, 16 * 1024 * 1024)
         request, sealed, _ = sealed_request(machine, {"model": "m", "messages": []})
-        # A real envelope, padded to the limit with the whitespace JSON allows: it is answered whole.
-        at_limit = sealed + b" " * (limit - len(sealed))
+        # A real envelope, padded to the limit with the whitespace JSON allows, ahead of it: were the last
+        # byte dropped, it would no longer parse. It is answered whole.
+        at_limit = b" " * (limit - len(sealed)) + sealed
         request["body"] = e2e.b64(at_limit)
         with verify.exchange("127.0.0.1", request, timeout=60) as lines:
             replies = [json.loads(line) for line in lines]
         self.assertEqual((replies[0], replies[-1]), ({"accepted": True}, {"end": True}))
         self.assertEqual(len(engine.requests), 1)
         # One byte more is refused by name, and the engine is not asked.
-        request["body"] = e2e.b64(at_limit + b" ")
+        request["body"] = e2e.b64(b" " + at_limit)
         with verify.exchange("127.0.0.1", request, timeout=60) as lines:
             self.assertEqual([json.loads(line) for line in lines], [{"error": "request_too_large"}])
         self.assertEqual(len(engine.requests), 1)
@@ -580,6 +586,30 @@ class BrokenOff(unittest.TestCase):
         self.assertEqual(replies[-1], {"error": "ValueError"})
         self.assertNotIn({"end": True}, replies)
         self.assertNotIn("antseed_usage_receipt", data.decode())
+
+    def test_an_event_the_engine_never_ends_is_not_held_without_limit(self):
+        machine, engine = serving_head(self)
+        self.addCleanup(setattr, e2e, "MAX_EVENT_CHARS", e2e.MAX_EVENT_CHARS)  # the module the service shares
+        e2e.MAX_EVENT_CHARS = 64
+        engine.tail = "data: " + "x" * 200  # no blank line ever ends it
+        replies, data, _, _ = ask(machine, {"model": "m", "messages": [], "stream": True})
+        self.assertEqual(replies[-1], {"error": "ValueError"})
+        self.assertNotIn({"end": True}, replies)
+        self.assertNotIn("antseed_usage_receipt", data.decode())
+
+    def test_a_second_machine_that_cannot_be_reached_is_given_up_on_quickly(self):
+        # Connecting has its own short limit, so a request whose caller left does not hold the check for long.
+        seen = {}
+        real = verify.socket.create_connection
+
+        def connect(address, timeout=None):
+            seen["timeout"] = timeout
+            return real(address, timeout=timeout)
+        serving_head(self)
+        verify.socket.create_connection = connect
+        self.addCleanup(setattr, verify.socket, "create_connection", real)
+        verify.call("127.0.0.1", {"op": "status"}, timeout=600)
+        self.assertEqual(seen["timeout"], verify.CONNECT_SECONDS)
 
     def test_a_caller_leaving_ends_its_wait_on_the_second_machine(self):
         machine, engine = serving_head(self)
