@@ -61,7 +61,9 @@ The tunnel keeps out whoever is on the network between the two machines. It does
 either machine, or whoever administers the head, from answering with a key of its own: only the TPM evidence
 says a key is the sealed one.
 
-The service on port 8898 takes JSON lines, one request per connection:
+The service on port 8898 takes JSON lines, one request per connection. Every request names the protocol
+version, `"v": 3`; to any other, or none, the service answers `{"error": "unsupported_version", "v": 3}` and
+does nothing else, so the service and whatever calls it (`verify.py`, the Antseed worker) are updated together.
 
 | `op` | Reply |
 | --- | --- |
@@ -71,7 +73,12 @@ The service on port 8898 takes JSON lines, one request per connection:
 | `status` | What the service is doing |
 
 A caller keeps its side of the connection open until the reply ends: closing it, even only for writing, means
-it left, and the engine's work is stopped.
+it left, and the work for it is stopped, a check of the second machine it was waiting on included. TCP gives
+the service no other sign that a caller is gone, and Antseed's worker keeps its side open
+(`test/check-relay.mjs` runs that client against the service).
+
+The service holds at most 40 connections, and closes one past that before reading it. A request line has
+120 seconds to arrive in full, and at most 32 sealed requests run or wait at once (`busy` past that).
 
 It cannot check the buyer's signature or payment, so it serves whoever can reach the port. That costs GPU time,
 not privacy: only the holder of a request's ephemeral key can open its answer. Keep the port off the internet.

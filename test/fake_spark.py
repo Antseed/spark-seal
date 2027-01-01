@@ -203,7 +203,7 @@ def start_head(maker, port=0, **kwargs):
     machine, engine = Machine(maker, "head", **kwargs), Engine()
     listening = machine.serve(port)
     server = machine.server
-    server.check_second = lambda: None
+    server.check_second = lambda *args, **kwargs: None
     server.EngineConnection = lambda host, timeout: http.client.HTTPConnection("127.0.0.1", engine.server_address[1], timeout=timeout)
     server.serving.set()
     server.status = "serving"

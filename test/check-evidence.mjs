@@ -3,24 +3,24 @@
 // ANTSEED_REPO is a built Antseed checkout. root.pem replaces the chip maker's root, for the software tests.
 import { readFileSync } from 'node:fs';
 import { connect } from 'node:net';
-import { pathToFileURL } from 'node:url';
-import { colonyModulePath } from './antseed.mjs';
+import { colonyModule, PROTOCOL } from './antseed.mjs';
 
 const [address, referencePath, repo, rootPath] = process.argv.slice(2);
-const { makeCredential, verifyPlatformEvidence } = await import(
-  pathToFileURL(colonyModulePath(repo, 'e2e.js')).href
-);
+const { makeCredential, verifyPlatformEvidence } = await colonyModule(repo, 'e2e.js');
+// The log a reply carries is at most 8 MiB to Antseed's verifier; past twice that it is not evidence.
+const MAX_REPLY_BYTES = 16 * 1024 * 1024;
 const [host, port = '8898'] = address.split(':');
 
 const call = (request) => new Promise((done, fail) => {
-  let text = '';
-  const socket = connect(Number(port), host, () => socket.write(`${JSON.stringify(request)}\n`));
-  // Decoded across chunks: a path in the log may split a multibyte character.
-  socket.setEncoding('utf8');
+  // Kept as the bytes that arrived and counted as such: decoded characters would let a reply of
+  // multibyte text through at several times the limit. Decoded once, whole, so none is split.
+  const chunks = [];
+  let bytes = 0;
+  const socket = connect(Number(port), host, () => socket.write(`${JSON.stringify({ ...request, v: PROTOCOL })}\n`));
   socket.on('data', (chunk) => {
-    text += chunk;
-    // The log a reply carries is at most 8 MiB to Antseed's verifier; past twice that it is not evidence.
-    if (text.length > 16 * 1024 * 1024) socket.destroy(new Error(`the answer to ${request.op} is over 16 MiB`));
+    bytes += chunk.length;
+    if (bytes > MAX_REPLY_BYTES) socket.destroy(new Error(`the answer to ${request.op} is over 16 MiB`));
+    else chunks.push(chunk);
   });
   socket.on('error', fail);
   // The whole exchange has this long, however slowly bytes keep arriving.
@@ -29,9 +29,9 @@ const call = (request) => new Promise((done, fail) => {
   socket.on('end', () => {
     let reply;
     try {
-      reply = JSON.parse(text);
+      reply = JSON.parse(Buffer.concat(chunks).toString('utf8'));
     } catch {
-      fail(new Error(`the answer to ${request.op} was cut off or is not JSON (${text.length} bytes)`));
+      fail(new Error(`the answer to ${request.op} was cut off or is not JSON (${bytes} bytes)`));
       return;
     }
     if (reply.error) fail(new Error(`server error ${reply.error}`));

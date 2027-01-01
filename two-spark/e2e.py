@@ -1,7 +1,7 @@
 """Antseed's colony-pool end-to-end encryption, envelope v3, and its usage receipts, as
 packages/node/src/colony-pool/worker-crypto.ts, usage-receipt.ts and docs/protocol/colony-pool.md define them. The service uses the worker side; verify.py and the tests use the
 buyer side. test/vectors/ checks both against the TypeScript code."""
-import base64, codecs, hashlib, json, os, re
+import base64, codecs, collections, hashlib, json, os, re
 from cryptography.hazmat.primitives import hashes, serialization
 from cryptography.hazmat.primitives.asymmetric import ec
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
@@ -76,9 +76,10 @@ def request_context(envelope, ciphertext):
         channel = ZERO_CHANNEL
     return channel.lower(), hashlib.sha256(ciphertext).hexdigest()
 
+Counts = collections.namedtuple("Counts", "input cached output")  # tokens; the input includes the cached ones
+
 def counts_of(usage):
-    """(input, cached input, output) of an OpenAI-style usage object, as Antseed bills it: cache hits are
-    part of the input."""
+    """The Counts of an OpenAI-style usage object, as Antseed bills it: cache hits are part of the input."""
     def count(value):
         return int(value) if isinstance(value, (int, float)) and not isinstance(value, bool) and value > 0 else 0
     details = usage.get("prompt_tokens_details")
@@ -86,12 +87,13 @@ def counts_of(usage):
     if cached is None:
         cached = usage.get("prompt_cache_hit_tokens", usage.get("cache_read_input_tokens"))
     total = count(usage.get("prompt_tokens"))
-    return total, min(count(cached), total), count(usage.get("completion_tokens"))
+    return Counts(total, min(count(cached), total), count(usage.get("completion_tokens")))
 
 def receipt_message(worker, channel, request, answer, status, counts):
+    counts = Counts(*counts)
     return "\n".join(["antseed-usage-receipt/v1", "worker:" + worker.lower(), "channel:" + channel.lower(),
                       "request:" + request, "answer:" + answer, f"status:{status}",
-                      f"input:{counts[0]}", f"cached-input:{counts[1]}", f"output:{counts[2]}"])
+                      f"input:{counts.input}", f"cached-input:{counts.cached}", f"output:{counts.output}"])
 
 # ── worker side ──
 
@@ -146,7 +148,7 @@ class ResponseSealer:
         self.seq, self.buffer = 0, ""
         self.decoder = codecs.getincrementaldecoder("utf-8")("replace")
         self.receipt, self.answer = receipt, hashlib.sha256(salt)
-        self.counts = [0, 0, 0]  # stay 0 when the engine reports no usage
+        self.counts = Counts(0, 0, 0)  # stay 0 when the engine reports no usage
         self.complete = False  # a whole `data: [DONE]` event was sealed: the engine finished its stream
 
     def _sealed(self, seq, aad, plaintext):
@@ -157,12 +159,12 @@ class ResponseSealer:
     def _count(self, usage):
         """Folds one usage report in, as Antseed's UsageTally does: the input from the report with the most
         of it, the largest output."""
-        total, cached, output = counts_of(usage)
-        if total <= 0 and output <= 0:
+        new, held = counts_of(usage), self.counts
+        if new.input <= 0 and new.output <= 0:
             return
-        if total > 0 and total >= self.counts[0]:
-            self.counts[0], self.counts[1] = total, cached
-        self.counts[2] = max(self.counts[2], output)
+        if new.input > 0 and new.input >= held.input:
+            held = held._replace(input=new.input, cached=new.cached)
+        self.counts = held._replace(output=max(held.output, new.output))
 
     def _receipt(self, status):
         if not self.receipt:
@@ -170,8 +172,8 @@ class ResponseSealer:
         signing, channel, request = self.receipt
         message = receipt_message(self.worker, channel, request, self.answer.hexdigest(), status, self.counts)
         signature = signing.sign(message.encode(), ec.ECDSA(hashes.SHA256()))
-        return {"antseed_usage_receipt": {"v": 1, "inputTokens": self.counts[0], "cachedInputTokens": self.counts[1],
-                                          "outputTokens": self.counts[2], "signature": b64(signature)}}
+        return {"antseed_usage_receipt": {"v": 1, "inputTokens": self.counts.input, "cachedInputTokens": self.counts.cached,
+                                          "outputTokens": self.counts.output, "signature": b64(signature)}}
 
     def seal_body(self, body, status):
         out = {"antseed_e2e": {"v": VERSION, "worker": self.worker, "salt": self.salt,
@@ -207,6 +209,9 @@ class ResponseSealer:
         return f"data: {compact(out)}\n\n"
 
     def _event(self, event, status):
+        # [DONE] ends the answer: an event after it could raise the counts of one already finished.
+        if self.complete:
+            raise ValueError("the engine sent an event after [DONE]")
         out = self._record(event.encode(), status, False)
         data = event_data(event)
         self.complete = self.complete or data == "[DONE]"

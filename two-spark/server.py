@@ -33,6 +33,11 @@ MAX_BODY_BYTES = 16 * 1024 * 1024
 MAX_LINE_BYTES = 4 * ((MAX_BODY_BYTES + 2) // 3) + 64 * 1024
 # Sealed requests held at once, waiting ones included: each keeps its whole prompt in locked memory.
 MAX_REQUESTS = 32
+# Connections held at once, whatever they are doing: each costs a thread and, while its request line arrives,
+# up to MAX_LINE_BYTES of locked memory. The few past MAX_REQUESTS are for `key`, `status` and evidence.
+MAX_CONNECTIONS = MAX_REQUESTS + 8
+REQUEST_LINE_SECONDS = 120  # for the whole request line, however slowly its bytes arrive
+FOLLOWER_CHECK_SECONDS = 60  # per exchange with the second machine while a request waits on it
 ADDRESS = re.compile(r"0x[0-9a-fA-F]{40}")
 SETTINGS = {}  # engine.json, read by main()
 ROLE = PEER = key = pub = signing = signing_pub = None
@@ -157,10 +162,11 @@ def require_same_engine(entries):
         if not same:
             verify.refuse("the second machine does not run what this one runs: " + path)
 
-def check_second():
+def check_second(timeout=600, watch=None):
     """Fresh TPM evidence from the second machine, judged by the record that came in this initrd: its chip must
-    be the one recorded. Once the secret is sent, it must still be the same boot: the same key."""
-    boot = verify.attest(SETTINGS["peer"], PEER)
+    be the one recorded. Once the secret is sent, it must still be the same boot: the same key. `watch` is told
+    each connection to it, so a caller that left can end the wait."""
+    boot = verify.attest(SETTINGS["peer"], PEER, timeout, watch)
     verify.judge(boot, PEER)
     require_same_engine(boot.entries)
     if second_key and boot.service_key != second_key[0]:
@@ -257,11 +263,19 @@ def closed(sock):
         return True
 
 class Caller:
-    """Watches the caller's connection while a request runs: once it closes, the engine's work is stopped."""
+    """Watches the caller's connection while a request runs: once it closes, the work done for it is stopped."""
     def __init__(self, sock):
-        self.sock, self.engine = sock, None  # engine: the socket to it, held here because http.client may let go
+        # engine: the socket this request waits on (the second machine's, then the engine's), held here
+        # because http.client may let go of it
+        self.sock, self.engine = sock, None
         self.gone, self.done = threading.Event(), threading.Event()
         threading.Thread(target=self.watch, daemon=True).start()
+
+    def hold(self, sock):
+        """The socket this request now waits on, or None once it stopped waiting."""
+        self.engine = sock
+        if sock is not None and self.gone.is_set():
+            self.interrupt()  # it left between two exchanges
 
     def watch(self):
         while not self.done.wait(0.1):
@@ -305,28 +319,38 @@ def answer(req, send, sock):
     finally:
         slots.remove(token)
 
+def check_second_for(caller):
+    """No prompt leaves this machine unless the other one still passes. One check at a time; a caller that left
+    gives its place up, and ends a check of its own that is still waiting on the second machine, so the next
+    request starts a new one. Only a refusal stops the service: a second machine that did not answer in time,
+    or a wait a leaving caller ended, fails that request alone."""
+    while not checking.acquire(timeout=0.1):
+        caller.check()
+    try:
+        caller.check()
+        try:
+            check_second(FOLLOWER_CHECK_SECONDS, caller.hold)
+        except verify.Refused as why:
+            stop(why)
+            raise
+        except (OSError, ValueError):
+            caller.check()
+            raise
+    finally:
+        caller.hold(None)
+        checking.release()
+
 def open_and_run(req, send, sock):
     body_bytes = base64.b64decode(req["body"])
     if len(body_bytes) > MAX_BODY_BYTES:
         send({"error": "request_too_large"})
         return
-    sealed = json.loads(body_bytes)
-    inner, length, base, (channel, request) = e2e.open_request(sealed, req["worker"], key)
+    inner, length, base, (channel, request) = e2e.open_request(body_bytes, req["worker"], key)
     body = engine_body(inner, length, req.get("check") is True)
     send({"accepted": True})
     caller = Caller(sock)
     try:
-        while not checking.acquire(timeout=0.1):
-            caller.check()  # a caller that left while waiting gives its place up
-        try:  # no prompt leaves this machine unless the other one still passes
-            caller.check()
-            try:
-                check_second()
-            except verify.Refused as why:
-                stop(why)
-                raise
-        finally:
-            checking.release()
+        check_second_for(caller)
         sealer = e2e.ResponseSealer(base, req["worker"], receipt=(signing, channel, request))
         run_engine(body, sealer, send, caller)
     finally:
@@ -364,7 +388,7 @@ def run_engine(body, sealer, send, caller):
     connection = EngineConnection("localhost", timeout=600)
     try:
         connection.connect()
-        caller.engine = connection.sock
+        caller.hold(connection.sock)
         caller.check()  # nothing reaches the engine for a caller that already left
         connection.request("POST", "/v1/chat/completions", json.dumps(body), {"Content-Type": "application/json"})
         response = connection.getresponse()
@@ -414,7 +438,7 @@ def attest_reply(req):
             tpm("tpm2_flushcontext", "-t")
         pcrs = {str(i): pcr(i) for i in PCRS}
         quote = read("q.msg")
-        if quote[-32:] == hashlib.sha256(b"".join(bytes.fromhex(pcrs[str(i)]) for i in PCRS)).digest():
+        if quote[-32:] == verify.pcr_digest(pcrs):
             break
         time.sleep(0.25)
     return {"intermediateCertificate": b64(read(os.path.join(HERE, "own-leaf.cer"))), "secret": b64(read("secret")),
@@ -443,6 +467,26 @@ def handle(req):
         return {}
     raise ValueError("unknown op")
 
+def read_line(sock, limit, seconds):
+    """The one request line of a connection, or None when it is over `limit` bytes. It has `seconds` in all:
+    a caller that sends a byte now and then holds its place no longer than one that sends nothing."""
+    deadline, parts, size = time.monotonic() + seconds, [], 0
+    while True:
+        left = deadline - time.monotonic()
+        if left <= 0:
+            raise TimeoutError("the request line took too long")
+        sock.settimeout(left)
+        part = sock.recv(65536)
+        if not part:
+            raise ValueError("unterminated request")
+        end = part.find(b"\n")
+        size += len(part) if end < 0 else end + 1
+        if size > limit:
+            return None
+        parts.append(part if end < 0 else part[: end + 1])
+        if end >= 0:
+            return b"".join(parts)
+
 class Handler(socketserver.StreamRequestHandler):
     timeout = 600
 
@@ -451,13 +495,17 @@ class Handler(socketserver.StreamRequestHandler):
 
     def handle(self):
         try:
-            line = self.rfile.readline(MAX_LINE_BYTES + 1)
-            if len(line) > MAX_LINE_BYTES:
+            line = read_line(self.connection, MAX_LINE_BYTES, REQUEST_LINE_SECONDS)
+            self.connection.settimeout(self.timeout)
+            if line is None:
                 self.send({"error": "request_too_large"})
                 return
-            if not line.endswith(b"\n"):
-                raise ValueError("unterminated request")
             req = json.loads(line)
+            # One protocol at a time: a caller of another version is told so by name, before anything it
+            # sent is acted on, instead of failing on a reply it cannot read.
+            if req.get("v") != verify.PROTOCOL:
+                self.send({"error": "unsupported_version", "v": verify.PROTOCOL})
+                return
             if req["op"] == "e2e" and ROLE == "head":
                 answer(req, self.send, self.connection)
                 return
@@ -476,6 +524,27 @@ class Handler(socketserver.StreamRequestHandler):
 class Server(socketserver.ThreadingTCPServer):
     allow_reuse_address = True
     daemon_threads = True
+
+    def __init__(self, *args):
+        super().__init__(*args)
+        self.places = threading.BoundedSemaphore(MAX_CONNECTIONS)
+
+    def process_request(self, request, client_address):
+        """A connection past the limit is closed before a thread is started or a byte of it is read."""
+        if not self.places.acquire(blocking=False):
+            self.shutdown_request(request)
+            return
+        try:
+            super().process_request(request, client_address)
+        except BaseException:
+            self.places.release()
+            raise
+
+    def process_request_thread(self, request, client_address):
+        try:
+            super().process_request_thread(request, client_address)
+        finally:
+            self.places.release()
 
 def main():
     global ROLE, PEER

@@ -18,6 +18,7 @@ import e2e
 from e2e import b64
 REF = os.path.join(HERE, "ref")
 PORT = 8898
+PROTOCOL = 3  # of the service's JSON lines: every request names it, and the service refuses any other
 PCRS = [0, 2, 4, 7, 8, 9, 10, 12, 14, 15]
 # Files whose content legitimately differs between boots. Only reading them is excused, never executing.
 DATA = ("/var/*", "/run/*", "/etc/cups/printers.conf", "/etc/cups/subscriptions.conf",
@@ -33,16 +34,25 @@ def refuse(why):
     raise Refused(why)
 
 @contextlib.contextmanager
-def exchange(host, req, timeout=600):
-    """Sends one request line to the service and gives its reply lines."""
+def exchange(host, req, timeout=600, watch=None):
+    """Sends one request line to the service and gives its reply lines. `watch` is told the connection, so
+    whoever waits on the answer can close it."""
     with socket.create_connection((host, PORT), timeout=timeout) as s:
-        s.sendall(json.dumps(req).encode() + b"\n")
-        with s.makefile("rb") as replies:
-            yield replies
+        if watch:
+            watch(s)
+        try:
+            s.sendall(json.dumps(dict(req, v=PROTOCOL)).encode() + b"\n")
+            with s.makefile("rb") as replies:
+                yield replies
+        finally:
+            if watch:
+                watch(None)
 
-def call(host, req, timeout=600):
-    with exchange(host, req, timeout) as replies:
+def call(host, req, timeout=600, watch=None):
+    with exchange(host, req, timeout, watch) as replies:
         reply = json.loads(replies.readline())
+    if reply.get("error") == "unsupported_version":
+        refuse(f"the service speaks protocol {reply.get('v')}, this verifier {PROTOCOL}: update both together")
     if "error" in reply:
         refuse("server error " + reply["error"])
     return reply
@@ -139,9 +149,13 @@ def check_quote(ak, reply, nonce):
     selected = [i for i in range(24) if mask >> i & 1]
     if selected != PCRS:
         refuse("unexpected PCR selection")
-    if r.sized() != sha(b"".join(bytes.fromhex(reply["pcrs"][str(i)]) for i in selected)):
+    if r.sized() != pcr_digest(reply["pcrs"], selected):
         refuse("PCR values do not match the signed quote")
     return reply["pcrs"]
+
+def pcr_digest(pcrs, selected=PCRS):
+    """What a quote signs of the PCR values (hex, by register number as text): their hash, in register order."""
+    return sha(b"".join(bytes.fromhex(pcrs[str(i)]) for i in selected))
 
 def key_measurement(service_key, signing_key):
     """What PCR 15 is extended with at boot: the keys this boot made."""
@@ -178,14 +192,15 @@ def check_log(text, pcrs):
         refuse("measurement violations (files open for writing while measured): " + ", ".join(sorted(set(violations))))
     return entries
 
-def evidence(host, refs):
+def evidence(host, refs, timeout=600, watch=None):
     """The machine's answer to a fresh challenge: the PlatformEvidence of @antseed/node."""
-    identity = call(host, {"op": "identity"})
+    identity = call(host, {"op": "identity"}, timeout, watch)
     ak, name = attestation_key(un(identity["akPublic"]))
     secret, nonce = os.urandom(32), os.urandom(32)
     # The intermediate is checked against the root after the answer; the EK is only used to wrap the secret.
     cert, chip = endorsement(un(identity["ekCertificate"]))
-    reply = call(host, {"op": "attest", "nonce": nonce.hex(), "credential": b64(make_credential(cert.public_key(), name, secret))})
+    reply = call(host, {"op": "attest", "nonce": nonce.hex(), "credential": b64(make_credential(cert.public_key(), name, secret))},
+                 timeout, watch)
     verify_chip_certificate(cert, un(reply["intermediateCertificate"]), refs)
     if un(reply["secret"]) != secret:
         refuse("the signing key is not inside the certified chip")
@@ -194,9 +209,9 @@ def evidence(host, refs):
 
 AttestedBoot = collections.namedtuple("AttestedBoot", "service_key signing_key chip pcrs entries")
 
-def attest(host, refs):
+def attest(host, refs, timeout=600, watch=None):
     """What a machine that answered a fresh challenge showed."""
-    reply, chip, pcrs = evidence(host, refs)
+    reply, chip, pcrs = evidence(host, refs, timeout, watch)
     entries = check_log(reply["imaLog"], pcrs)
     pub, signing = bytes.fromhex(reply["serviceKey"]), bytes.fromhex(reply["signingKey"])
     e2e.public_key(pub)
@@ -238,6 +253,11 @@ def record(folder, refs, boot):
     chips = (refs["good"] or {}).get("chips") or [chip]
     if chip not in chips:
         refuse(f"the record is of another TPM chip than this one ({chip}): delete it to record this machine")
+    # A boot judge() could never accept is not recorded: it would replace a record that works.
+    if pcrs["12"] == "0" * 64:
+        refuse("programs were not recorded: the IMA policy was not loaded")
+    if set(pcrs["9"]) == {"0"}:
+        refuse("this boot measured no initrd (PCR 9)")
     os.makedirs(folder, exist_ok=True)
     files = set(entries) | {tuple(f) for f in (refs["good"] or {}).get("files", [])}
     with open(os.path.join(folder, "good-boot.json"), "w") as out:
@@ -279,8 +299,6 @@ def main():
     refs = load_refs(folder)
     boot = attest(host, refs)
     if mode == "enroll":
-        if boot.pcrs["12"] == "0" * 64:
-            refuse("programs were not recorded: the IMA policy was not loaded")
         print(f"enrolled TPM chip {boot.chip}: check it is this machine's. {record(folder, refs, boot)} programs and files")
         return
     judge(boot, refs)

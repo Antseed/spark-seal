@@ -1,6 +1,6 @@
 """server.py and verify.py end to end on a software TPM (fake_spark.py). With ANTSEED_REPO set to a built
 Antseed checkout, the same evidence is also judged by @antseed/node's verifyPlatformEvidence."""
-import fcntl, json, os, resource, socket, subprocess, sys, tempfile, threading, time, types, unittest, warnings
+import fcntl, json, os, resource, shutil, socket, subprocess, sys, tempfile, threading, time, types, unittest, warnings
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
 import fake_spark
@@ -25,16 +25,16 @@ def serving_head(test, **kwargs):
     test.addCleanup(engine.server_close)
     test.addCleanup(engine.shutdown)
     verify.PORT = listening.server_address[1]
+    machine.listening = listening
     return machine, engine
 
 def refs_of(folder=None):
     return {"root": maker.root, "good": json.load(open(os.path.join(folder, "good-boot.json"))) if folder else None}
 
-folders = []  # removed when the tests end
-
-def enroll():
-    folders.append(tempfile.TemporaryDirectory(prefix="ref-"))
-    folder = folders[-1].name
+def enroll(test):
+    """A record of the machine now serving, in a folder that is removed with `test`."""
+    folder = tempfile.mkdtemp(prefix="ref-")
+    test.addCleanup(shutil.rmtree, folder, True)
     boot = verify.attest("127.0.0.1", refs_of())
     verify.record(folder, refs_of(), boot)
     return folder
@@ -50,7 +50,7 @@ def antseed_verdict(folder):
 class Evidence(unittest.TestCase):
     def test_enrolled_boot_verifies(self):
         machine, _ = serving_head(self)
-        folder = enroll()
+        folder = enroll(self)
         record = json.load(open(os.path.join(folder, "good-boot.json")))
         self.assertEqual(sorted(record), ["bootPcrs", "chips", "dataPaths", "files"])
         self.assertEqual(record["chips"], [machine.chip()])
@@ -64,7 +64,7 @@ class Evidence(unittest.TestCase):
 
     def test_refuses_a_program_the_record_lacks(self):
         machine, _ = serving_head(self)
-        folder = enroll()
+        folder = enroll(self)
         machine.files.append(("/usr/bin/other", True))
         machine.log()
         boot = verify.attest("127.0.0.1", refs_of(folder))
@@ -75,7 +75,7 @@ class Evidence(unittest.TestCase):
 
     def test_refuses_violations_even_under_data_paths(self):
         machine, _ = serving_head(self)
-        folder = enroll()
+        folder = enroll(self)
         machine.violations.add("/var/lib/example/state")
         machine.log()
         with self.assertRaisesRegex(verify.Refused, "violations.*/var/lib/example/state"):
@@ -99,7 +99,7 @@ def sealed_request(machine, body, check=False, key=None):
 def send_line(request):
     """A connection to the service with `request` sent on it."""
     s = verify.socket.create_connection(("127.0.0.1", verify.PORT), timeout=15)
-    s.sendall(json.dumps(request).encode() + b"\n")
+    s.sendall(json.dumps(dict(request, v=verify.PROTOCOL)).encode() + b"\n")
     return s
 
 def ask(machine, body, check=False, key=None):
@@ -117,7 +117,7 @@ def records(data, stream):
 class Records(unittest.TestCase):
     def test_enrolling_again_keeps_the_excused_paths_as_they_are(self):
         serving_head(self)
-        folder = enroll()
+        folder = enroll(self)
         path = os.path.join(folder, "good-boot.json")
         for narrowed in (["/run/*"], []):
             with open(path) as f:
@@ -129,6 +129,98 @@ class Records(unittest.TestCase):
             verify.record(folder, refs_of(folder), boot)
             with open(path) as f:
                 self.assertEqual(json.load(f)["dataPaths"], narrowed)
+
+    def test_a_boot_no_record_could_accept_is_not_enrolled_over_one_that_works(self):
+        machine, _ = serving_head(self)
+        folder = enroll(self)
+        path = os.path.join(folder, "good-boot.json")
+        with open(path) as f:
+            before = f.read()
+        machine.set_pcr(9, bytes(32))  # booted without the initrd being measured
+        boot = verify.attest("127.0.0.1", refs_of())
+        with self.assertRaisesRegex(verify.Refused, "measured no initrd"):
+            verify.record(folder, refs_of(folder), boot)
+        with open(path) as f:
+            self.assertEqual(f.read(), before)
+
+class Protocol(unittest.TestCase):
+    """The service's own lines: the version they name, and how many callers it holds before reading them."""
+    def reply_to(self, line):
+        with socket.create_connection(("127.0.0.1", verify.PORT), timeout=15) as s:
+            s.sendall(line)
+            return json.loads(s.makefile("rb").readline())
+
+    def test_names_its_version_to_a_caller_of_another(self):
+        machine, engine = serving_head(self)
+        # A verifier from before versions, one of another version, and the operation that no longer exists.
+        for request in ({"op": "identity"}, {"op": "identity", "v": 2}, {"op": "chat", "prompt": "hi"}):
+            self.assertEqual(self.reply_to(json.dumps(request).encode() + b"\n"), {"error": "unsupported_version", "v": 3})
+        self.assertEqual(verify.call("127.0.0.1", {"op": "status"}), {"status": "serving"})
+        # And this verifier says which side is behind when the service is the newer one.
+        machine.server.verify = type("Newer", (), {"PROTOCOL": 4, "__getattr__": lambda self, name: getattr(verify, name)})()
+        with self.assertRaisesRegex(verify.Refused, "speaks protocol 4, this verifier 3"):
+            verify.call("127.0.0.1", {"op": "status"})
+        self.assertEqual(engine.requests, [])
+
+    def test_holds_no_more_connections_than_its_limit_and_reads_nothing_of_the_rest(self):
+        machine, _ = serving_head(self)
+        machine.listening.places = threading.BoundedSemaphore(2)
+        before = threading.active_count()
+        idle = [socket.create_connection(("127.0.0.1", verify.PORT), timeout=15) for _ in range(2)]  # send nothing
+        for s in idle:
+            self.addCleanup(s.close)
+        for _ in range(100):
+            if threading.active_count() == before + 2:
+                break
+            time.sleep(0.05)
+        self.assertEqual(threading.active_count(), before + 2)
+        for _ in range(6):  # past the limit: closed at once, with no thread and nothing read
+            with socket.create_connection(("127.0.0.1", verify.PORT), timeout=15) as s:
+                self.assertEqual(s.recv(1), b"")
+        self.assertEqual(threading.active_count(), before + 2)
+        idle[0].close()  # a place is free again
+        for _ in range(100):
+            try:
+                self.assertEqual(verify.call("127.0.0.1", {"op": "status"}), {"status": "serving"})
+                break
+            except (ValueError, OSError):
+                time.sleep(0.05)
+        else:
+            self.fail("the place of a caller that left was not freed")
+
+    def test_a_request_line_has_one_deadline_however_slowly_it_arrives(self):
+        machine, engine = serving_head(self)
+        machine.server.REQUEST_LINE_SECONDS = 0.6
+        with socket.create_connection(("127.0.0.1", verify.PORT), timeout=15) as s:
+            started = time.monotonic()
+
+            def trickle():  # a byte every 100 ms would keep a per-read timeout from ever firing
+                try:
+                    for _ in range(40):
+                        s.sendall(b" ")
+                        time.sleep(0.1)
+                except OSError:
+                    pass
+            threading.Thread(target=trickle, daemon=True).start()
+            self.assertEqual(json.loads(s.makefile("rb").readline()), {"error": "TimeoutError"})
+            self.assertLess(time.monotonic() - started, 2)
+        self.assertEqual(engine.requests, [])
+
+    def test_antseed_s_own_worker_client_relays_a_request_and_its_answer(self):
+        if not REPO:
+            self.skipTest("needs ANTSEED_REPO, a built Antseed checkout")
+        machine, engine = serving_head(self)
+        for stream, kind in ((False, "application/json"), (True, "text/event-stream")):
+            request, _, bases = sealed_request(machine, {"model": "m", "messages": [], "stream": stream})
+            done = subprocess.run(["node", os.path.join(HERE, "check-relay.mjs"), str(verify.PORT), REPO],
+                                  input=json.dumps(request), capture_output=True, text=True, timeout=60)
+            self.assertEqual(done.returncode, 0, done.stderr)
+            relayed = json.loads(done.stdout)
+            self.assertEqual((relayed["serving"], relayed["events"]), (True, ["accepted", f"start 200 {kind}", "data"]))
+            data = e2e.un(relayed["data"])
+            plain = e2e.open_stream(data, 200, bases) if stream else e2e.open_body(data, 200, bases).decode()
+            self.assertIn('"content":', plain.replace(": ", ":"))
+        self.assertEqual(len(engine.requests), 2)
 
 class Requests(unittest.TestCase):
     def test_answers_sealed_and_forwards_only_what_a_buyer_may_set(self):
@@ -167,7 +259,7 @@ class Requests(unittest.TestCase):
         machine, engine = serving_head(self)
         machine.server.MAX_REQUESTS = 2
         asked, release = threading.Event(), threading.Event()
-        machine.server.check_second = lambda: (asked.set(), release.wait(10))
+        machine.server.check_second = lambda *args, **kwargs: (asked.set(), release.wait(10))
         request, _, _ = sealed_request(machine, {"model": "m", "messages": []})
         first = send_line(request)  # holds the follower check
         self.assertTrue(asked.wait(10))
@@ -220,7 +312,7 @@ class TwoMachines(unittest.TestCase):
         self.addCleanup(listening.server_close)
         self.addCleanup(listening.shutdown)
         verify.PORT = listening.server_address[1]
-        record = enroll()
+        record = enroll(self)
         path = os.path.join(record, "good-boot.json")
         with open(path) as f:
             stored = json.load(f)
@@ -272,7 +364,7 @@ class TwoMachines(unittest.TestCase):
         self.second.set_pcr(0, bytes(31) + b"\x01")  # another boot than the recorded one
         request, _, _ = sealed_request(self.head, {"model": "m", "messages": []})
         with socket.create_connection(("127.0.0.1", listening.server_address[1]), timeout=30) as s:
-            s.sendall(json.dumps(request).encode() + b"\n")
+            s.sendall(json.dumps(dict(request, v=verify.PROTOCOL)).encode() + b"\n")
             replies = [json.loads(line) for line in s.makefile("rb")]
         self.assertEqual(replies[-1], {"error": "Refused"})
         self.assertFalse(server.serving.is_set())
@@ -307,7 +399,7 @@ class TwoMachines(unittest.TestCase):
         self.addCleanup(listening.server_close)
         self.addCleanup(listening.shutdown)
         verify.PORT = listening.server_address[1]
-        folder = enroll()
+        folder = enroll(self)
         other = Machine(maker, "second")
         listening = other.serve()
         self.addCleanup(listening.server_close)
@@ -389,7 +481,7 @@ class BrokenOff(unittest.TestCase):
         asked, release, finished, tries = threading.Event(), threading.Event(), threading.Event(), []
         connect, handled = machine.server.EngineConnection, machine.server.answer
 
-        def paused():
+        def paused(*args, **kwargs):
             asked.set()
             release.wait(10)
 
@@ -417,7 +509,7 @@ class BrokenOff(unittest.TestCase):
     def test_a_caller_that_closed_only_its_side_for_writing_has_left(self):
         machine, engine = serving_head(self)
         asked, release = threading.Event(), threading.Event()
-        machine.server.check_second = lambda: (asked.set(), release.wait(10))
+        machine.server.check_second = lambda *args, **kwargs: (asked.set(), release.wait(10))
         request, _, _ = sealed_request(machine, {"model": "m", "messages": []})
         with send_line(request) as s:
             self.assertTrue(asked.wait(10))
@@ -466,12 +558,57 @@ class BrokenOff(unittest.TestCase):
         machine, engine = serving_head(self)
         limit = machine.server.MAX_BODY_BYTES
         self.assertEqual(limit, 16 * 1024 * 1024)
+        request, sealed, _ = sealed_request(machine, {"model": "m", "messages": []})
+        # A real envelope, padded to the limit with the whitespace JSON allows: it is answered whole.
+        at_limit = sealed + b" " * (limit - len(sealed))
+        request["body"] = e2e.b64(at_limit)
+        with verify.exchange("127.0.0.1", request, timeout=60) as lines:
+            replies = [json.loads(line) for line in lines]
+        self.assertEqual((replies[0], replies[-1]), ({"accepted": True}, {"end": True}))
+        self.assertEqual(len(engine.requests), 1)
+        # One byte more is refused by name, and the engine is not asked.
+        request["body"] = e2e.b64(at_limit + b" ")
+        with verify.exchange("127.0.0.1", request, timeout=60) as lines:
+            self.assertEqual([json.loads(line) for line in lines], [{"error": "request_too_large"}])
+        self.assertEqual(len(engine.requests), 1)
+
+    def test_an_event_after_the_done_event_ends_the_answer_unsigned(self):
+        # Whole, and after [DONE]: counted, it would raise what an answer already finished is owed.
+        machine, engine = serving_head(self)
+        engine.tail = 'data: [DONE]\n\ndata: {"usage": {"prompt_tokens": 900, "completion_tokens": 900}}\n\n'
+        replies, data, _, _ = ask(machine, {"model": "m", "messages": [], "stream": True})
+        self.assertEqual(replies[-1], {"error": "ValueError"})
+        self.assertNotIn({"end": True}, replies)
+        self.assertNotIn("antseed_usage_receipt", data.decode())
+
+    def test_a_caller_leaving_ends_its_wait_on_the_second_machine(self):
+        machine, engine = serving_head(self)
+        ours, theirs = socket.socketpair()  # stands for the connection to a second machine that stopped answering
+        self.addCleanup(ours.close)
+        self.addCleanup(theirs.close)
+        waiting, ended = threading.Event(), threading.Event()
+
+        def check(timeout=None, watch=None):
+            if ended.is_set():
+                return  # the second machine answers again
+            watch(ours)
+            waiting.set()
+            try:
+                if not ours.recv(1):
+                    raise OSError("the wait was ended")
+            finally:
+                watch(None)
+                ended.set()
+        machine.server.check_second = check
         request, _, _ = sealed_request(machine, {"model": "m", "messages": []})
-        for size, error in ((limit, "JSONDecodeError"), (limit + 1, "request_too_large")):
-            request["body"] = e2e.b64(b"x" * size)  # at the limit it is read, and is no envelope
-            with verify.exchange("127.0.0.1", request, timeout=30) as lines:
-                self.assertEqual(json.loads(next(lines)), {"error": error})
-        self.assertEqual(engine.requests, [])
+        s = send_line(request)
+        self.assertTrue(waiting.wait(10))
+        s.close()
+        self.assertTrue(ended.wait(5), "the check went on waiting for a caller that left")
+        # Its place in the queue is free: the next request is checked and answered.
+        replies, _, _, _ = ask(machine, {"model": "m", "messages": []})
+        self.assertEqual(replies[-1], {"end": True})
+        self.assertEqual(len(engine.requests), 1)
 
     def test_a_stream_cut_short_of_its_declared_length_is_never_marked_whole(self):
         machine, engine = serving_head(self)

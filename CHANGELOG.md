@@ -5,12 +5,21 @@
 ### Two Sparks: Antseed's envelope, receipts and chip pinning
 
 - **Breaking:** the service speaks only Antseed's v3 envelope. The `chat` operation is gone and `identity`
-  replies with `ekCertificate` and `akPublic`, so update `verify.py` together with the service.
+  replies with `ekCertificate` and `akPublic`. Every request now names the protocol version (`"v": 3`), and a
+  caller of another version is answered `unsupported_version`. Update the whole `two-spark/` folder wherever
+  `verify.py` runs, together with the service: `verify.py` needs the `e2e.py` beside it.
 - The service speaks Antseed's colony-pool end-to-end envelope (v3) with a P-256 key.
 - Each boot makes a second key that signs a usage receipt for every complete sealed answer, with zero token
   counts when the engine reports no usage. PCR 15 records both keys, and `attest` and `key` answer with
   `signingKey`.
-- The service holds at most 32 sealed requests at once and answers `busy` past that.
+- The service holds at most 32 sealed requests at once and answers `busy` past that. It holds at most 40
+  connections, closing one past that unread, and gives a request line 120 seconds to arrive.
+- A caller that leaves while its request waits on a check of the second machine ends that check, and such a
+  check waits at most 60 seconds on each exchange.
+- An event after a stream's `[DONE]` ends the answer without a receipt, so a late usage report cannot raise
+  what a finished answer is owed.
+- `verify.py enroll` refuses a boot that measured no initrd (PCR 9) or recorded no programs, and leaves the
+  record it had.
 - A record of a good boot names the machine's TPM chip (`chips`). The head gives its secret only to the second
   machine it has a chip for. **Records made before this are refused: delete them and enroll both machines again.**
 - A sealed boot stops the services and log writers that would change the record.
