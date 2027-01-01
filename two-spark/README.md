@@ -104,7 +104,7 @@ initrd stops the writers instead, all through `/run`, so `sealed.off` or `uninst
 
 | On every sealed boot | |
 | --- | --- |
-| Masked | cron, anacron, every systemd timer on the system disk, unattended-upgrades, dpkg backup, logrotate, man-db, apport, snapd, the desktop (display manager), Docker and containerd, rsyslog |
+| Masked | cron, anacron, every systemd timer on the system disk, unattended-upgrades, dpkg backup, logrotate, man-db, apport, snapd, the desktop (display manager), DGX Dashboard (it checks for updates through PackageKit), PackageKit, apt news, fwupd, Docker and containerd, rsyslog |
 | `/run/utmp` | Points at `/dev/null`, so `who` shows nobody |
 | Login banner | `pam_motd` is taken out of the `sshd` and `login` PAM files (bind mounts) |
 
