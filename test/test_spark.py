@@ -307,7 +307,7 @@ class Requests(unittest.TestCase):
 ENGINE = "/opt/sealed-tp2/bin/engine"
 
 class TwoMachines(unittest.TestCase):
-    def pair(self, change_record=lambda record: None, once=False, engine_file=None):
+    def pair(self, change_record=lambda record: None, once=False, engine_file=None, prepare=None):
         """A head pairing with a second machine, its record of it changed by `change_record`. Returns the head
         and what each engine was started with; the machines stay in self.head and self.second."""
         measured = {} if engine_file is None else {
@@ -334,9 +334,12 @@ class TwoMachines(unittest.TestCase):
         got = {}
         second.server.start_engine = lambda secret: got.update(second=secret)
         server.start_engine = lambda secret, listener: got.update(head=secret)
-        server.wait_ready = lambda: None
+        real_wait_ready, server.wait_ready = server.wait_ready, lambda: None
         if once:  # the head retries a refused machine for ever: end it at its first wait
             server.time = types.SimpleNamespace(sleep=lambda seconds: sys.exit())
+        self.wait_ready = real_wait_ready
+        if prepare:
+            prepare(server, second)
         done = threading.Thread(target=server.pair, args=(None,), daemon=True)
         done.start()
         done.join(10)
@@ -394,6 +397,169 @@ class TwoMachines(unittest.TestCase):
         watcher.join(10)
         self.assertFalse(server.serving.is_set())
         self.assertIn("the engine exited", server.status)
+
+    def restart(self, second):
+        second.set_pcr(15, bytes(32))  # a new boot: PCR 15 starts empty, then records the new keys
+        second.server.make_key()
+
+    def pair_while_the_second_restarts(self, after_restart=None, during_load=None, before_secret=None):
+        """The head pairs while the second machine restarts: before it takes the first secret (`before_secret`),
+        or else while the head loads. `after_restart` and `during_load` get the second machine and the head."""
+        secrets, engines = [], []
+
+        def change(server, second):
+            def start(secret, listener):
+                process = types.SimpleNamespace(killed=False, poll=lambda: None, wait=lambda: None)
+                process.kill = lambda: setattr(process, "killed", True)
+                server.engine.append(process)
+                engines.append(process)
+                secrets.append(secret)
+
+            def wait_ready():
+                if len(engines) != 1 or before_secret:
+                    return
+                if during_load:
+                    during_load(second, server)
+                    return
+                self.restart(second)
+                if after_restart:
+                    after_restart(second)
+
+            deliver = server.send_secret
+
+            def send_secret(peer_point, secret):
+                server.send_secret = deliver
+                if before_secret:
+                    self.restart(second)
+                deliver(peer_point, secret)
+
+            server.start_engine, server.wait_ready, server.send_secret = start, wait_ready, send_secret
+            server.watch_engine = lambda process: None
+            server.REPAIR_SECONDS, server.REPAIR_PAUSE = 3, 0.2
+
+        server, got = self.pair(prepare=change)
+        return server, secrets, engines
+
+    def assert_paired_again(self, server, secrets, engines):
+        self.assertEqual(server.status, "serving")
+        self.assertEqual([process.killed for process in engines], [True, False])
+        self.assertNotEqual(secrets[0], secrets[1])
+        self.assertEqual(server.engine, engines[1:])
+
+    def test_a_second_machine_that_restarted_before_serving_is_paired_with_again(self):
+        def lose_the_engine(second):
+            raise RuntimeError("the engine exited")
+
+        for after_restart in (None, lose_the_engine):
+            self.assert_paired_again(*self.pair_while_the_second_restarts(after_restart))
+
+    def test_a_second_machine_still_restarting_is_waited_for(self):
+        def lose_the_engine_while_it_is_down(second, server):
+            attest, tries = server.verify.attest, []
+
+            def offline(*args, **kwargs):
+                tries.append(1)
+                if len(tries) < 3:
+                    raise ConnectionRefusedError("down")
+                server.verify.attest = attest
+                self.restart(second)
+                return attest(*args, **kwargs)
+
+            server.verify.attest = offline
+            self.addCleanup(setattr, server.verify, "attest", attest)
+            raise RuntimeError("the engine exited")
+
+        self.assert_paired_again(*self.pair_while_the_second_restarts(during_load=lose_the_engine_while_it_is_down))
+
+    def test_a_second_machine_that_restarts_in_the_middle_of_a_check_is_checked_again(self):
+        def restart_between_the_two_requests(second, server):
+            call, check = server.verify.call, server.check_second
+
+            def split(host, req, *args, **kwargs):
+                if req["op"] != "attest":
+                    return call(host, req, *args, **kwargs)
+                server.verify.call = call
+                self.restart(second)
+                raise server.verify.ServiceError("server error CalledProcessError")
+
+            def check_once_split(*args, **kwargs):
+                server.check_second = check
+                server.verify.call = split
+                return check(*args, **kwargs)
+
+            self.addCleanup(setattr, server.verify, "call", call)
+            server.check_second = check_once_split
+            raise RuntimeError("the engine exited")
+
+        self.assert_paired_again(*self.pair_while_the_second_restarts(during_load=restart_between_the_two_requests))
+
+    def test_a_second_machine_that_restarted_before_the_secret_reached_it_is_paired_with_again(self):
+        server, secrets, engines = self.pair_while_the_second_restarts(before_secret=True)
+        self.assertEqual((server.status, len(secrets), [process.killed for process in engines]), ("serving", 1, [False]))
+
+    def test_an_engine_that_exits_beside_an_unchanged_second_machine_stops_the_head(self):
+        def lose_the_engine(second, server):
+            raise RuntimeError("the engine exited")
+
+        server, secrets, _ = self.pair_while_the_second_restarts(during_load=lose_the_engine)
+        self.assertFalse(server.serving.is_set())
+        self.assertIn("the engine exited", server.status)
+        self.assertEqual(len(secrets), 1)
+
+    def test_a_second_machine_that_restarts_while_the_engine_loads_is_noticed(self):
+        server, _ = self.pair()
+        server.engine.append(types.SimpleNamespace(poll=lambda: None, kill=lambda: None))
+        server.EngineConnection = lambda *args, **kwargs: (_ for _ in ()).throw(OSError("still loading"))
+        server.LOAD_CHECK_SECONDS = 0
+        server.time = types.SimpleNamespace(sleep=lambda seconds: None, monotonic=time.monotonic)
+        self.restart(self.second)
+        with self.assertRaises(server.Rebooted):
+            self.wait_ready()
+
+    def test_a_second_machine_refused_while_the_engine_loads_ends_the_wait(self):
+        server, _ = self.pair()
+        server.engine.append(types.SimpleNamespace(poll=lambda: None, kill=lambda: None))
+        server.EngineConnection = lambda *args, **kwargs: (_ for _ in ()).throw(OSError("still loading"))
+        server.LOAD_CHECK_SECONDS = 0
+        server.time = types.SimpleNamespace(sleep=lambda seconds: None, monotonic=time.monotonic)
+        self.second.set_pcr(0, bytes(31) + b"\x01")
+        with self.assertRaisesRegex(server.verify.Refused, "firmware or kernel changed"):
+            self.wait_ready()
+
+    def test_a_second_machine_silent_while_the_engine_loads_ends_the_wait(self):
+        server, _ = self.pair()
+        server.engine.append(types.SimpleNamespace(poll=lambda: None, kill=lambda: None))
+        server.EngineConnection = lambda *args, **kwargs: (_ for _ in ()).throw(OSError("still loading"))
+        server.LOAD_CHECK_SECONDS = server.REPAIR_SECONDS = 0
+        server.time = types.SimpleNamespace(sleep=lambda seconds: None, monotonic=time.monotonic)
+        server.check_second = lambda *args: (_ for _ in ()).throw(ConnectionRefusedError("down"))
+        with self.assertRaisesRegex(TimeoutError, "stopped answering"):
+            self.wait_ready()
+
+    def test_a_caller_is_told_refused_whichever_kind_of_refusal_it_was(self):
+        server, _ = self.pair()
+        listening = server.Server(("127.0.0.1", 0), server.Handler)
+        threading.Thread(target=listening.serve_forever, daemon=True).start()
+        self.addCleanup(listening.server_close)
+        self.addCleanup(listening.shutdown)
+        server.handle = lambda req: (_ for _ in ()).throw(server.Rebooted("rebooted"))
+        with socket.create_connection(("127.0.0.1", listening.server_address[1]), timeout=30) as s:
+            s.sendall(json.dumps({"op": "status", "v": verify.PROTOCOL}).encode() + b"\n")
+            self.assertEqual(json.loads(s.makefile("rb").readline()), {"error": "Refused"})
+
+    def test_a_second_machine_that_restarted_into_another_boot_stops_the_head(self):
+        server, secrets, _ = self.pair_while_the_second_restarts(lambda second: second.set_pcr(0, bytes(31) + b"\x01"))
+        self.assertFalse(server.serving.is_set())
+        self.assertIn("firmware or kernel changed (PCR 0)", server.status)
+        self.assertEqual(len(secrets), 1)
+
+    def test_a_refusal_found_while_recovering_is_the_reason_reported(self):
+        def lose_the_engine(second):
+            second.set_pcr(0, bytes(31) + b"\x01")
+            raise RuntimeError("the engine exited")
+
+        server, _, _ = self.pair_while_the_second_restarts(lose_the_engine)
+        self.assertIn("firmware or kernel changed (PCR 0)", server.status)
 
     def test_a_follower_running_another_engine_gets_no_secret(self):
         for changed, paired in ((False, True), (True, False)):

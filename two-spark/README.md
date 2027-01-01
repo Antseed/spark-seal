@@ -16,7 +16,7 @@ configured, no pool admits the machine and no buyer sends it anything.
 | Who | Checks | Does not check |
 | --- | --- | --- |
 | Buyer | The head: certified TPM, a chip the record names, boot (PCR 0, 2, 4, 7, 8, 9, 14), every program run and file root read, no measurement violations, both keys in PCR 15. That covers the head's code, engine settings and its record of the second machine. | The second machine directly. It relies on the head's measured code. |
-| Head | The second, the same way, against the record of it in the head's initrd, **including its TPM chip**: before sending the secret, again before using it, again when the engine is up, and before every prompt. The key must stay the same. A record that names no chip accepts no machine. | |
+| Head | The second, the same way, against the record of it in the head's initrd, **including its TPM chip**: before sending the secret, again before using it, again when the engine is up, and before every prompt. The key must stay the same; only before serving, a second machine that restarted and passes again is paired with anew. A record that names no chip accepts no machine. | |
 | Second | Only itself (its one-way locks). | **Who sent the secret.** |
 
 The second machine holds no user data, so it does not need to know the sender. A stranger on its
@@ -155,9 +155,9 @@ sudo touch /etc/sealed-enforce && sudo update-initramfs -u && sudo update-grub &
 ```
 
 **Restart both**, everywhere below, means `sudo reboot` on S and then at once on H, without waiting in between.
-The old head is then down before S is back, so it cannot pair with S's new boot, and S's old boot is gone before
-the new head is up. If S is slow to shut down, the new head may still pair with the old boot and stop: restart
-both again.
+A head that is up first and paired with S's old boot pairs again once S is back, if it has not served yet. An old
+head that is still waiting to pair, or still loading, must not be left up: it could hand S's new boot its one secret
+before H restarts.
 
 1. **S:** `./install.sh second && sudo reboot` (not enforcing). `systemctl is-active sealed` must say
    `active`; if not, `journalctl -u sealed` and fix before going on.

@@ -162,6 +162,13 @@ def require_same_engine(entries):
         if not same:
             verify.refuse("the second machine does not run what this one runs: " + path)
 
+class Rebooted(verify.Refused):
+    """The second machine passes, but it is another boot than the one that holds the secret."""
+
+REPAIR_SECONDS = 600  # how long a second machine that stopped answering has to come back restarted
+REPAIR_PAUSE = 10
+LOAD_CHECK_SECONDS = 60  # while the engine loads, how often to look for a second machine that restarted
+
 def check_second(timeout=600, waiter=None):
     """Fresh TPM evidence from the second machine, judged by the record that came in this initrd: its chip must
     be the one recorded. Once the secret is sent, it must still be the same boot: the same key. `waiter` (a
@@ -170,7 +177,7 @@ def check_second(timeout=600, waiter=None):
     verify.judge(boot, PEER)
     require_same_engine(boot.entries)
     if second_key and boot.service_key != second_key[0]:
-        verify.refuse("the second machine rebooted or was replaced")
+        raise Rebooted("the second machine rebooted or was replaced")
     return boot.service_key
 
 def send_secret(peer_point, secret):
@@ -195,6 +202,9 @@ def stop(why):
         process.kill()
 
 def wait_ready():
+    """Until the engine answers. It need not exit when the second machine restarts or changes while it loads,
+    so the second is checked here too: a refusal ends the wait, and so does no answer for REPAIR_SECONDS."""
+    looked = answered = time.monotonic()
     while True:
         if engine[0].poll() is not None:
             raise RuntimeError("the engine exited")
@@ -205,32 +215,89 @@ def wait_ready():
                 return
         except (OSError, http.client.HTTPException):
             pass
+        if time.monotonic() - looked >= LOAD_CHECK_SECONDS:
+            try:
+                check_second(REPAIR_PAUSE)
+                answered = time.monotonic()
+            except verify.ServiceError:
+                pass
+            except verify.Refused:
+                raise
+            except Exception:
+                pass  # not answering
+            looked = time.monotonic()
+            if looked - answered >= REPAIR_SECONDS:
+                raise TimeoutError("the second machine stopped answering while the engine loaded")
         time.sleep(5)
 
+def rebooted_clean(error):
+    """Retry only if the original error or a follow-up check reports Rebooted.
+
+    Rebooted means the second machine passed verification with a different boot key. Other refusals are final,
+    and one that a follow-up check finds is raised.
+    After any other error, an error the service answered included, the checks repeat for REPAIR_SECONDS: a
+    second machine that is restarting does not answer or fails a request that spans two boots, and one still
+    shutting down answers as the old boot.
+    """
+    if isinstance(error, Rebooted):
+        return True
+    if isinstance(error, verify.Refused) and not isinstance(error, verify.ServiceError):
+        return False
+    deadline = time.monotonic() + REPAIR_SECONDS
+    while time.monotonic() < deadline:
+        try:
+            check_second(REPAIR_PAUSE)
+        except Rebooted:
+            return True
+        except verify.ServiceError:
+            pass
+        except verify.Refused:
+            raise
+        except Exception:
+            pass  # not answering
+        time.sleep(REPAIR_PAUSE)
+    return False
+
 def pair(listener):
-    """Head only. Retries until the second machine passes; after the secret leaves, any failure is final."""
+    """Head only. Retries until the second machine passes; after the secret leaves, a failure is final, except
+    that a second machine that restarted before this one served is paired with again, under a new secret."""
     while True:
         try:
             pub = check_second()
-            break
         except Exception as error:
             say(f"waiting for the second machine: {type(error).__name__}: {error}")
             time.sleep(10)
-    try:
-        second_key.append(pub)
-        secret = os.urandom(32).hex().encode()
-        send_secret(pub, secret)
-        check_second()  # what the follower ran to start, checked before this side ever uses the secret
-        say("second machine checked twice; loading the model")
-        start_engine(secret, listener)
-        wait_ready()
-        check_second()  # what both engines loaded on the way up
+            continue
+        try:
+            second_key.append(pub)
+            secret = os.urandom(32).hex().encode()
+            send_secret(pub, secret)
+            check_second()  # what the follower ran to start, checked before this side ever uses the secret
+            say("second machine checked twice; loading the model")
+            start_engine(secret, listener)
+            wait_ready()
+            check_second()  # what both engines loaded on the way up
+        except Exception as error:
+            try:
+                again = rebooted_clean(error)
+            except verify.Refused as why:
+                again, error = False, why
+            if not again:
+                stop(f"{type(error).__name__}: {error}")
+                return
+            say("the second machine restarted before serving; pairing again")
+            # Nothing was served under the old secret, and the boot that held it is gone.
+            for process in engine:
+                process.kill()
+                process.wait()
+            engine.clear()
+            second_key.clear()
+            continue
         serving.set()
         say("serving")
         for process in engine:
             threading.Thread(target=watch_engine, args=(process,), daemon=True).start()
-    except Exception as error:
-        stop(f"{type(error).__name__}: {error}")
+        return
 
 class EngineConnection(http.client.HTTPConnection):
     def connect(self):
@@ -529,7 +596,9 @@ class Handler(socketserver.StreamRequestHandler):
                 with attesting:  # the TPM tool files are shared, and one secret is taken
                     reply = handle(req)
         except Exception as error:
-            reply = {"error": type(error).__name__}  # never the message: it could quote a prompt
+            # A refusal is "Refused" to a caller whichever kind it is.
+            name = "Refused" if isinstance(error, verify.Refused) else type(error).__name__
+            reply = {"error": name}  # never the message: it could quote a prompt
         try:
             self.send(reply)
         except OSError:

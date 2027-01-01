@@ -31,6 +31,9 @@ tpm2b = lambda b: struct.pack(">H", len(b)) + b
 class Refused(Exception):
     pass
 
+class ServiceError(Refused):
+    """The service answered a request with an error, and showed nothing to judge."""
+
 def refuse(why):
     raise Refused(why)
 
@@ -113,7 +116,7 @@ def call(host, req, timeout=600, waiter=None):
     if reply.get("error") == "unsupported_version":
         refuse(f"the service speaks protocol {reply.get('v')}, this verifier {PROTOCOL}: update both together")
     if "error" in reply:
-        refuse("server error " + reply["error"])
+        raise ServiceError("server error " + reply["error"])
     return reply
 
 def load_refs(folder):

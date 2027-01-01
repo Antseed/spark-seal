@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Two Sparks: a second machine that restarts before the head has served is paired with again, under a new secret,
+  once its new boot passes every check. It used to stop the head until both were restarted.
 - A sealed boot also masks DGX Dashboard, PackageKit, apt news and fwupd. The dashboard's update check ran `apt`
   after the record was made, and the proof of that boot was refused from then on.
 - Two Sparks: the engine sets `NCCL_DEBUG=WARN`, so TensorFold no longer captures NCCL's log in `/tmp`.
