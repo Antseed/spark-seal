@@ -307,7 +307,7 @@ class Requests(unittest.TestCase):
 ENGINE = "/opt/sealed-tp2/bin/engine"
 
 class TwoMachines(unittest.TestCase):
-    def pair(self, change_record=lambda record: None, once=False, engine_file=None):
+    def pair(self, change_record=lambda record: None, once=False, engine_file=None, prepare=None):
         """A head pairing with a second machine, its record of it changed by `change_record`. Returns the head
         and what each engine was started with; the machines stay in self.head and self.second."""
         measured = {} if engine_file is None else {
@@ -337,6 +337,8 @@ class TwoMachines(unittest.TestCase):
         server.wait_ready = lambda: None
         if once:  # the head retries a refused machine for ever: end it at its first wait
             server.time = types.SimpleNamespace(sleep=lambda seconds: sys.exit())
+        if prepare:
+            prepare(server, second)
         done = threading.Thread(target=server.pair, args=(None,), daemon=True)
         done.start()
         done.join(10)
@@ -394,6 +396,54 @@ class TwoMachines(unittest.TestCase):
         watcher.join(10)
         self.assertFalse(server.serving.is_set())
         self.assertIn("the engine exited", server.status)
+
+    def pair_with_a_second_that_restarts(self, during_load):
+        """The second machine restarts once, while the head loads: `during_load(head)` is what the head sees."""
+        secrets, engines = [], []
+
+        def change(server, second):
+            def start(secret, listener):
+                process = types.SimpleNamespace(killed=False, poll=lambda: None, wait=lambda: None)
+                process.kill = lambda: setattr(process, "killed", True)
+                server.engine.append(process)
+                engines.append(process)
+                secrets.append(secret)
+
+            def wait_ready():
+                if len(engines) == 1:
+                    during_load(second)
+
+            server.start_engine, server.wait_ready = start, wait_ready
+            server.watch_engine = lambda process: None
+
+        server, got = self.pair(prepare=change)
+        return server, secrets, engines
+
+    def test_a_second_machine_that_restarted_before_serving_is_paired_with_again(self):
+        def restart_and_lose_the_engine(second):
+            self.restart(second)
+            raise RuntimeError("the engine exited")
+
+        for during_load in (self.restart, restart_and_lose_the_engine):
+            server, secrets, engines = self.pair_with_a_second_that_restarts(during_load)
+            self.assertEqual(server.status, "serving")
+            self.assertEqual([process.killed for process in engines], [True, False])
+            self.assertNotEqual(secrets[0], secrets[1])
+            self.assertEqual(server.engine, engines[1:])
+
+    def restart(self, second):
+        second.set_pcr(15, bytes(32))  # a new boot: PCR 15 starts empty, then records the new keys
+        second.server.make_key()
+
+    def test_a_second_machine_that_restarted_into_another_boot_stops_the_head(self):
+        def restart_changed(second):
+            self.restart(second)
+            second.set_pcr(0, bytes(31) + b"\x01")
+
+        server, secrets, engines = self.pair_with_a_second_that_restarts(restart_changed)
+        self.assertFalse(server.serving.is_set())
+        self.assertIn("firmware or kernel changed (PCR 0)", server.status)
+        self.assertEqual(len(secrets), 1)
 
     def test_a_follower_running_another_engine_gets_no_secret(self):
         for changed, paired in ((False, True), (True, False)):

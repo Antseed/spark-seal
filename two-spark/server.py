@@ -162,6 +162,9 @@ def require_same_engine(entries):
         if not same:
             verify.refuse("the second machine does not run what this one runs: " + path)
 
+class Rebooted(verify.Refused):
+    """The second machine passes, but it is another boot than the one that holds the secret."""
+
 def check_second(timeout=600, waiter=None):
     """Fresh TPM evidence from the second machine, judged by the record that came in this initrd: its chip must
     be the one recorded. Once the secret is sent, it must still be the same boot: the same key. `waiter` (a
@@ -170,7 +173,7 @@ def check_second(timeout=600, waiter=None):
     verify.judge(boot, PEER)
     require_same_engine(boot.entries)
     if second_key and boot.service_key != second_key[0]:
-        verify.refuse("the second machine rebooted or was replaced")
+        raise Rebooted("the second machine rebooted or was replaced")
     return boot.service_key
 
 def send_secret(peer_point, secret):
@@ -207,30 +210,55 @@ def wait_ready():
             pass
         time.sleep(5)
 
+def rebooted_clean(error):
+    """Whether pairing failed only because the second machine restarted: its new boot passes the same checks as
+    the first. Any other refusal is final."""
+    if isinstance(error, verify.Refused):
+        return isinstance(error, Rebooted)
+    try:
+        check_second()
+    except Rebooted:
+        return True
+    except Exception:
+        return False
+    return False
+
 def pair(listener):
-    """Head only. Retries until the second machine passes; after the secret leaves, any failure is final."""
+    """Head only. Retries until the second machine passes; after the secret leaves, a failure is final, except
+    that a second machine that restarted before this one served is paired with again, under a new secret."""
     while True:
         try:
             pub = check_second()
-            break
         except Exception as error:
             say(f"waiting for the second machine: {type(error).__name__}: {error}")
             time.sleep(10)
-    try:
-        second_key.append(pub)
-        secret = os.urandom(32).hex().encode()
-        send_secret(pub, secret)
-        check_second()  # what the follower ran to start, checked before this side ever uses the secret
-        say("second machine checked twice; loading the model")
-        start_engine(secret, listener)
-        wait_ready()
-        check_second()  # what both engines loaded on the way up
+            continue
+        try:
+            second_key.append(pub)
+            secret = os.urandom(32).hex().encode()
+            send_secret(pub, secret)
+            check_second()  # what the follower ran to start, checked before this side ever uses the secret
+            say("second machine checked twice; loading the model")
+            start_engine(secret, listener)
+            wait_ready()
+            check_second()  # what both engines loaded on the way up
+        except Exception as error:
+            if not rebooted_clean(error):
+                stop(f"{type(error).__name__}: {error}")
+                return
+            say("the second machine restarted before serving; pairing again")
+            # Nothing was served under the old secret, and the boot that held it is gone.
+            for process in engine:
+                process.kill()
+                process.wait()
+            engine.clear()
+            second_key.clear()
+            continue
         serving.set()
         say("serving")
         for process in engine:
             threading.Thread(target=watch_engine, args=(process,), daemon=True).start()
-    except Exception as error:
-        stop(f"{type(error).__name__}: {error}")
+        return
 
 class EngineConnection(http.client.HTTPConnection):
     def connect(self):
