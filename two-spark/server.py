@@ -203,8 +203,8 @@ def stop(why):
 
 def wait_ready():
     """Until the engine answers. It need not exit when the second machine restarts or changes while it loads,
-    so the second is checked here too, and a refusal ends the wait."""
-    looked = time.monotonic()
+    so the second is checked here too: a refusal ends the wait, and so does no answer for REPAIR_SECONDS."""
+    looked = answered = time.monotonic()
     while True:
         if engine[0].poll() is not None:
             raise RuntimeError("the engine exited")
@@ -218,6 +218,7 @@ def wait_ready():
         if time.monotonic() - looked >= LOAD_CHECK_SECONDS:
             try:
                 check_second(REPAIR_PAUSE)
+                answered = time.monotonic()
             except verify.ServiceError:
                 pass
             except verify.Refused:
@@ -225,6 +226,8 @@ def wait_ready():
             except Exception:
                 pass  # not answering
             looked = time.monotonic()
+            if looked - answered >= REPAIR_SECONDS:
+                raise TimeoutError("the second machine stopped answering while the engine loaded")
         time.sleep(5)
 
 def rebooted_clean(error):
@@ -593,7 +596,9 @@ class Handler(socketserver.StreamRequestHandler):
                 with attesting:  # the TPM tool files are shared, and one secret is taken
                     reply = handle(req)
         except Exception as error:
-            reply = {"error": type(error).__name__}  # never the message: it could quote a prompt
+            # A refusal is "Refused" to a caller whichever kind it is.
+            name = "Refused" if isinstance(error, verify.Refused) else type(error).__name__
+            reply = {"error": name}  # never the message: it could quote a prompt
         try:
             self.send(reply)
         except OSError:

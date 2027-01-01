@@ -156,7 +156,8 @@ sudo touch /etc/sealed-enforce && sudo update-initramfs -u && sudo update-grub &
 
 **Restart both**, everywhere below, means `sudo reboot` on S and then at once on H, without waiting in between.
 A head that is up first and paired with S's old boot pairs again once S is back, if it has not served yet. An old
-head that is still waiting to pair must not be left up: it could hand S's new boot its one secret before H restarts.
+head that is still waiting to pair, or still loading, must not be left up: it could hand S's new boot its one secret
+before H restarts.
 
 1. **S:** `./install.sh second && sudo reboot` (not enforcing). `systemctl is-active sealed` must say
    `active`; if not, `journalctl -u sealed` and fix before going on.

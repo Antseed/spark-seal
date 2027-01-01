@@ -526,6 +526,27 @@ class TwoMachines(unittest.TestCase):
         with self.assertRaisesRegex(server.verify.Refused, "firmware or kernel changed"):
             self.wait_ready()
 
+    def test_a_second_machine_silent_while_the_engine_loads_ends_the_wait(self):
+        server, _ = self.pair()
+        server.engine.append(types.SimpleNamespace(poll=lambda: None, kill=lambda: None))
+        server.EngineConnection = lambda *args, **kwargs: (_ for _ in ()).throw(OSError("still loading"))
+        server.LOAD_CHECK_SECONDS = server.REPAIR_SECONDS = 0
+        server.time = types.SimpleNamespace(sleep=lambda seconds: None, monotonic=time.monotonic)
+        server.check_second = lambda *args: (_ for _ in ()).throw(ConnectionRefusedError("down"))
+        with self.assertRaisesRegex(TimeoutError, "stopped answering"):
+            self.wait_ready()
+
+    def test_a_caller_is_told_refused_whichever_kind_of_refusal_it_was(self):
+        server, _ = self.pair()
+        listening = server.Server(("127.0.0.1", 0), server.Handler)
+        threading.Thread(target=listening.serve_forever, daemon=True).start()
+        self.addCleanup(listening.server_close)
+        self.addCleanup(listening.shutdown)
+        server.handle = lambda req: (_ for _ in ()).throw(server.Rebooted("rebooted"))
+        with socket.create_connection(("127.0.0.1", listening.server_address[1]), timeout=30) as s:
+            s.sendall(json.dumps({"op": "status", "v": verify.PROTOCOL}).encode() + b"\n")
+            self.assertEqual(json.loads(s.makefile("rb").readline()), {"error": "Refused"})
+
     def test_a_second_machine_that_restarted_into_another_boot_stops_the_head(self):
         server, secrets, _ = self.pair_while_the_second_restarts(lambda second: second.set_pcr(0, bytes(31) + b"\x01"))
         self.assertFalse(server.serving.is_set())
