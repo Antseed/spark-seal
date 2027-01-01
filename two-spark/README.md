@@ -117,8 +117,9 @@ with `sealed.off`, to update.
 
 This list covers the violations seen so far (motd, utmp, journal and other logs).
 
-The engine writes no log of its own either: both `engine-*.json` set `NCCL_DEBUG=WARN`. Without it TensorFold
-captures NCCL's log in `/tmp` and reads it back while NCCL still holds it open, which is such a violation.
+Both `engine-*.json` files set `NCCL_DEBUG=WARN` to disable TensorFold's capture of NCCL output to a file in
+`/tmp`. Without this setting, TensorFold reads the capture file while NCCL still has it open for writing,
+causing a measurement violation.
 `verify.py enroll` names every file that still has one and records nothing until they are gone.
 
 ## Before you start
@@ -153,18 +154,20 @@ On both Sparks:
 sudo touch /etc/sealed-enforce && sudo update-initramfs -u && sudo update-grub && sudo reboot
 ```
 
+**Restart both**, everywhere below, means S first: reboot S, wait until it answers (`nc -z S 8898`), and only then
+reboot H. An H that is up first pairs with S's old boot and stops serving once S comes back with a new one.
+
 1. **S:** `./install.sh second && sudo reboot` (not enforcing). `systemctl is-active sealed` must say
    `active`; if not, `journalctl -u sealed` and fix before going on.
 2. **S:** enforce. Check `active` again.
 3. **L:** `python3 verify.py --ref ref-second enroll S`.
 4. **L → H:** copy `ref-second/` into this folder on H.
-5. **H:** `./install.sh head && sudo reboot` (not enforcing), and reboot S. Check `active` on both.
+5. **H:** `./install.sh head` (not enforcing), then restart both. Check `active` on both.
 6. **L:** `python3 verify.py status H` until `serving` or `stopped`.
 7. The first time it stops: the follower engine read files the record lacks. **Before rebooting S**, read
-   the names, run the `enroll S` command of step 3 again (it adds to the record), then repeat 4 to 6, with S
-   rebooted and answering **before** H is. An H that boots first pairs with S's old boot, which then goes away
-   with what was to be recorded. Expect two or three rounds. A stop always needs both machines rebooted.
-8. **H:** once `serving`, enforce. Reboot S too. Wait for `serving`.
+   the names, run the `enroll S` command of step 3 again (it adds to the record), then repeat 4 to 6.
+   Expect two or three rounds. A stop always needs both machines restarted.
+8. **H:** once `serving`, enforce, but leave out the final `reboot`: restart both instead. Wait for `serving`.
 9. **Worker machine:** open the SSH tunnel to H ([below](#serving-a-colony-pool)) and leave it open. A login
    adds what it reads and runs to H's program log, so it has to be there before H is recorded.
 10. **L:** `rm -f ref/good-boot.json; python3 verify.py enroll H`.
