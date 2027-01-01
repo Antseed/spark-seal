@@ -470,6 +470,28 @@ class TwoMachines(unittest.TestCase):
 
         self.assert_paired_again(*self.pair_while_the_second_restarts(during_load=lose_the_engine_while_it_is_down))
 
+    def test_a_second_machine_that_restarts_in_the_middle_of_a_check_is_checked_again(self):
+        def restart_between_the_two_requests(second, server):
+            call, check = server.verify.call, server.check_second
+
+            def split(host, req, *args, **kwargs):
+                if req["op"] != "attest":
+                    return call(host, req, *args, **kwargs)
+                server.verify.call = call
+                self.restart(second)
+                raise server.verify.ServiceError("server error CalledProcessError")
+
+            def check_once_split(*args, **kwargs):
+                server.check_second = check
+                server.verify.call = split
+                return check(*args, **kwargs)
+
+            self.addCleanup(setattr, server.verify, "call", call)
+            server.check_second = check_once_split
+            raise RuntimeError("the engine exited")
+
+        self.assert_paired_again(*self.pair_while_the_second_restarts(during_load=restart_between_the_two_requests))
+
     def test_a_second_machine_that_restarted_before_the_secret_reached_it_is_paired_with_again(self):
         server, secrets, engines = self.pair_while_the_second_restarts(before_secret=True)
         self.assertEqual((server.status, len(secrets), [process.killed for process in engines]), ("serving", 1, [False]))

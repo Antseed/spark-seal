@@ -165,9 +165,6 @@ def require_same_engine(entries):
 class Rebooted(verify.Refused):
     """The second machine passes, but it is another boot than the one that holds the secret."""
 
-class SecretNotTaken(verify.Refused):
-    """The second machine answered the secret with an error: it may no longer be the boot that was checked."""
-
 REPAIR_SECONDS = 600  # how long a second machine that stopped answering has to come back restarted
 REPAIR_PAUSE = 10
 
@@ -185,10 +182,7 @@ def check_second(timeout=600, waiter=None):
 def send_secret(peer_point, secret):
     mine = e2e.generate_key()
     box = secret_box(mine.exchange(ec.ECDH(), e2e.public_key(peer_point))).encrypt(bytes(12), secret, None)
-    try:
-        verify.call(SETTINGS["peer"], {"op": "secret", "key": b64(e2e.point(mine)), "box": b64(box)})
-    except verify.Refused as why:
-        raise SecretNotTaken(str(why)) from why
+    verify.call(SETTINGS["peer"], {"op": "secret", "key": b64(e2e.point(mine)), "box": b64(box)})
 
 stopping = threading.Lock()
 stopped = []  # why, once: the first reason is the one an operator has to fix
@@ -223,12 +217,13 @@ def rebooted_clean(error):
     """Retry only if the original error or a follow-up check reports Rebooted.
 
     Rebooted means the second machine passed verification with a different boot key. Other refusals are final.
-    After any other error, or a secret it did not take, the checks repeat for REPAIR_SECONDS: a second machine
-    that is restarting does not answer, and one still shutting down answers as the old boot.
+    After any other error, an error the service answered included, the checks repeat for REPAIR_SECONDS: a
+    second machine that is restarting does not answer or fails a request that spans two boots, and one still
+    shutting down answers as the old boot.
     """
     if isinstance(error, Rebooted):
         return True
-    if isinstance(error, verify.Refused) and not isinstance(error, SecretNotTaken):
+    if isinstance(error, verify.Refused) and not isinstance(error, verify.ServiceError):
         return False
     deadline = time.monotonic() + REPAIR_SECONDS
     while time.monotonic() < deadline:
@@ -236,6 +231,8 @@ def rebooted_clean(error):
             check_second(REPAIR_PAUSE)
         except Rebooted:
             return True
+        except verify.ServiceError:
+            pass
         except verify.Refused:
             return False
         except Exception:
