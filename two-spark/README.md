@@ -16,7 +16,7 @@ configured, no pool admits the machine and no buyer sends it anything.
 | Who | Checks | Does not check |
 | --- | --- | --- |
 | Buyer | The head: certified TPM, a chip the record names, boot (PCR 0, 2, 4, 7, 8, 9, 14), every program run and file root read, no measurement violations, both keys in PCR 15. That covers the head's code, engine settings and its record of the second machine. | The second machine directly. It relies on the head's measured code. |
-| Head | The second, the same way, against the record of it in the head's initrd, **including its TPM chip**: before sending the secret, again before using it, again when the engine is up, and before every prompt. The key must stay the same. A record that names no chip accepts no machine. | |
+| Head | The second, the same way, against the record of it in the head's initrd, **including its TPM chip**: before sending the secret, again before using it, again when the engine is up, and before every prompt. The key must stay the same; only before serving, a second machine that restarted and passes again is paired with anew. A record that names no chip accepts no machine. | |
 | Second | Only itself (its one-way locks). | **Who sent the secret.** |
 
 The second machine holds no user data, so it does not need to know the sender. A stranger on its
