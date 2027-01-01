@@ -167,6 +167,7 @@ class Rebooted(verify.Refused):
 
 REPAIR_SECONDS = 600  # how long a second machine that stopped answering has to come back restarted
 REPAIR_PAUSE = 10
+LOAD_CHECK_SECONDS = 60  # while the engine loads, how often to look for a second machine that restarted
 
 def check_second(timeout=600, waiter=None):
     """Fresh TPM evidence from the second machine, judged by the record that came in this initrd: its chip must
@@ -201,6 +202,9 @@ def stop(why):
         process.kill()
 
 def wait_ready():
+    """Until the engine answers. It need not exit when the second machine restarts while it loads, so that is
+    looked for here; anything else the second shows is judged by the check that follows."""
+    looked = time.monotonic()
     while True:
         if engine[0].poll() is not None:
             raise RuntimeError("the engine exited")
@@ -211,12 +215,21 @@ def wait_ready():
                 return
         except (OSError, http.client.HTTPException):
             pass
+        if time.monotonic() - looked >= LOAD_CHECK_SECONDS:
+            try:
+                check_second(REPAIR_PAUSE)
+            except Rebooted:
+                raise
+            except Exception:
+                pass
+            looked = time.monotonic()
         time.sleep(5)
 
 def rebooted_clean(error):
     """Retry only if the original error or a follow-up check reports Rebooted.
 
-    Rebooted means the second machine passed verification with a different boot key. Other refusals are final.
+    Rebooted means the second machine passed verification with a different boot key. Other refusals are final,
+    and one that a follow-up check finds is raised.
     After any other error, an error the service answered included, the checks repeat for REPAIR_SECONDS: a
     second machine that is restarting does not answer or fails a request that spans two boots, and one still
     shutting down answers as the old boot.
@@ -234,7 +247,7 @@ def rebooted_clean(error):
         except verify.ServiceError:
             pass
         except verify.Refused:
-            return False
+            raise
         except Exception:
             pass  # not answering
         time.sleep(REPAIR_PAUSE)
@@ -260,7 +273,11 @@ def pair(listener):
             wait_ready()
             check_second()  # what both engines loaded on the way up
         except Exception as error:
-            if not rebooted_clean(error):
+            try:
+                again = rebooted_clean(error)
+            except verify.Refused as why:
+                again, error = False, why
+            if not again:
                 stop(f"{type(error).__name__}: {error}")
                 return
             say("the second machine restarted before serving; pairing again")

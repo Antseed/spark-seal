@@ -334,9 +334,10 @@ class TwoMachines(unittest.TestCase):
         got = {}
         second.server.start_engine = lambda secret: got.update(second=secret)
         server.start_engine = lambda secret, listener: got.update(head=secret)
-        server.wait_ready = lambda: None
+        real_wait_ready, server.wait_ready = server.wait_ready, lambda: None
         if once:  # the head retries a refused machine for ever: end it at its first wait
             server.time = types.SimpleNamespace(sleep=lambda seconds: sys.exit())
+        self.wait_ready = real_wait_ready
         if prepare:
             prepare(server, second)
         done = threading.Thread(target=server.pair, args=(None,), daemon=True)
@@ -505,11 +506,29 @@ class TwoMachines(unittest.TestCase):
         self.assertIn("the engine exited", server.status)
         self.assertEqual(len(secrets), 1)
 
+    def test_a_second_machine_that_restarts_while_the_engine_loads_is_noticed(self):
+        server, _ = self.pair()
+        server.engine.append(types.SimpleNamespace(poll=lambda: None, kill=lambda: None))
+        server.EngineConnection = lambda *args, **kwargs: (_ for _ in ()).throw(OSError("still loading"))
+        server.LOAD_CHECK_SECONDS = 0
+        server.time = types.SimpleNamespace(sleep=lambda seconds: None, monotonic=time.monotonic)
+        self.restart(self.second)
+        with self.assertRaises(server.Rebooted):
+            self.wait_ready()
+
     def test_a_second_machine_that_restarted_into_another_boot_stops_the_head(self):
         server, secrets, _ = self.pair_while_the_second_restarts(lambda second: second.set_pcr(0, bytes(31) + b"\x01"))
         self.assertFalse(server.serving.is_set())
         self.assertIn("firmware or kernel changed (PCR 0)", server.status)
         self.assertEqual(len(secrets), 1)
+
+    def test_a_refusal_found_while_recovering_is_the_reason_reported(self):
+        def lose_the_engine(second):
+            second.set_pcr(0, bytes(31) + b"\x01")
+            raise RuntimeError("the engine exited")
+
+        server, _, _ = self.pair_while_the_second_restarts(lose_the_engine)
+        self.assertIn("firmware or kernel changed (PCR 0)", server.status)
 
     def test_a_follower_running_another_engine_gets_no_secret(self):
         for changed, paired in ((False, True), (True, False)):
