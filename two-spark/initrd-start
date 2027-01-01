@@ -45,11 +45,13 @@ ln -s ../sealed.service $dir/$link/sealed.service
 
 # A sealed boot starts nothing that would run programs or change files after the record was made: scheduled
 # jobs, package updates, a desktop, containers, text logs. Everything here is in /run, so a boot without this
-# script (sealed.off, or after uninstall.sh) has them all back.
+# script (sealed.off, or after uninstall.sh) has them all back. Masking timers.target covers every timer it
+# starts (weekly ones such as fstrim run long after the record); sysstat.service starts sysstat's two itself.
 for unit in cron.service anacron.service anacron.timer apt-daily.service apt-daily.timer apt-daily-upgrade.service \
     apt-daily-upgrade.timer unattended-upgrades.service dpkg-db-backup.timer logrotate.timer man-db.timer \
     motd-news.timer fwupd-refresh.timer apport.service snapd.service snapd.socket display-manager.service \
-    gdm.service gdm3.service docker.service docker.socket containerd.service rsyslog.service syslog.socket; do
+    gdm.service gdm3.service docker.service docker.socket containerd.service rsyslog.service syslog.socket \
+    timers.target sysstat-collect.timer sysstat-summary.timer; do
     ln -s /dev/null $dir/$unit
 done
 

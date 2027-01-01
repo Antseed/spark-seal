@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- A sealed boot masks every systemd timer. One that fired after the record was made, such as the weekly
+  `fstrim` or sysstat's 10-minute collection, could run an unrecorded program and stop the service.
+
 ### Two Sparks: Antseed's envelope, receipts and chip pinning
 
 - **Breaking:** the service speaks only Antseed's v3 envelope. The `chat` operation is gone and `identity`
