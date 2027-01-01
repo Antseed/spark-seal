@@ -48,7 +48,9 @@ ln -s ../sealed.service $dir/$link/sealed.service
 # script (sealed.off, or after uninstall.sh) has them all back.
 for unit in cron.service anacron.service apt-daily.service apt-daily-upgrade.service unattended-upgrades.service \
     apport.service snapd.service snapd.socket display-manager.service gdm.service gdm3.service docker.service \
-    docker.socket containerd.service rsyslog.service syslog.socket; do
+    docker.socket containerd.service rsyslog.service syslog.socket \
+    dgx-dashboard.service dgx-dashboard-admin.service packagekit.service packagekit-offline-update.service \
+    apt-news.service esm-cache.service fwupd.service; do
     ln -s /dev/null $dir/$unit
 done
 # Every timer, by name: timers.target does not start them all, and one that fires after the record was made
