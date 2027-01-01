@@ -154,8 +154,13 @@ On both Sparks:
 sudo touch /etc/sealed-enforce && sudo update-initramfs -u && sudo update-grub && sudo reboot
 ```
 
-**Restart both**, everywhere below, means S first: reboot S, wait until it answers (`nc -z S 8898`), and only then
-reboot H. An H that is up first pairs with S's old boot and stops serving once S comes back with a new one.
+**Restart both**, everywhere below, means S first: reboot S, wait until it has gone down and then answers again,
+and only then reboot H. An H that is up first pairs with S's old boot and stops serving once S comes back with a
+new one. The old boot still answers for a while after `reboot`, so wait for both:
+
+```bash
+while nc -z -w 3 S 8898; do sleep 2; done; until nc -z -w 3 S 8898; do sleep 5; done
+```
 
 1. **S:** `./install.sh second && sudo reboot` (not enforcing). `systemctl is-active sealed` must say
    `active`; if not, `journalctl -u sealed` and fix before going on.
