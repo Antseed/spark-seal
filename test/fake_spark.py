@@ -166,7 +166,8 @@ class EngineHandler(http.server.BaseHTTPRequestHandler):
             self.end_headers()
             self.wfile.write(text)
             return
-        usage = {"prompt_tokens": 7, "completion_tokens": 2, "total_tokens": 9}
+        # Some of the prompt came from a cache: a receipt has to say how much, not only the total.
+        usage = {"prompt_tokens": 7, "completion_tokens": 2, "total_tokens": 9, "prompt_tokens_details": {"cached_tokens": 3}}
         if body["stream"]:
             chunks = [{"choices": [{"index": 0, "delta": {"content": "Hel"}}]},
                       {"choices": [{"index": 0, "delta": {"content": "lo"}, "finish_reason": "stop"}]},

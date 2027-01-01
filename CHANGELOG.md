@@ -16,7 +16,9 @@
   connections, closing one past that unread, and gives a request line 120 seconds to arrive.
 - A caller that leaves while its request waits on a check of the second machine ends that check, and such a
   check reaches the second machine within 5 seconds and then uses a 60-second socket timeout. A stream event
-  over 4 MiB ends the answer unsigned.
+  over 4,194,304 decoded characters ends the answer unsigned, and a comment after `[DONE]` is left out.
+- `verify.py` gives a whole reply one deadline, and the head's status keeps the first reason it stopped.
+- A policy that was a symbolic link before the install is put back as that link by `uninstall.sh`.
 - An event after a stream's `[DONE]` ends the answer without a receipt, so a late usage report cannot raise
   what a finished answer is owed.
 - `verify.py enroll` refuses a boot that measured no initrd (PCR 9) or recorded no programs, and leaves the

@@ -375,6 +375,10 @@ class TwoMachines(unittest.TestCase):
         self.assertFalse(server.serving.is_set())
         self.assertTrue(got["killed"])
         self.assertEqual(asked, [])
+        # The engine's watcher wakes on that kill: what the operator reads is still why the head stopped.
+        server.watch_engine(types.SimpleNamespace(wait=lambda: None))
+        self.assertIn("firmware or kernel changed (PCR 0)", server.status)
+        self.assertNotIn("the engine exited", server.status)
 
     def test_a_head_whose_engine_exited_stops_saying_it_serves(self):
         server, _ = self.pair()
@@ -434,7 +438,7 @@ class Receipts(unittest.TestCase):
         for envelope in envelopes:
             answer.update(e2e.un(envelope["ct"]))
         counts = (receipt["inputTokens"], receipt["cachedInputTokens"], receipt["outputTokens"])
-        self.assertEqual(counts, (7, 0, 2))
+        self.assertEqual(counts, (7, 3, 2))
         public = machine.server.signing.public_key()
 
         def verify_for(channel, request_digest):
@@ -447,7 +451,7 @@ class Receipts(unittest.TestCase):
         if REPO:
             self.assertEqual(antseed_counts(receipt, {"worker": WORKER, "channel": CHANNEL, "request": digest,
                                                       "answer": answer.hexdigest(), "status": 200},
-                                            e2e.point(machine.server.signing).hex()), "7,0,2")
+                                            e2e.point(machine.server.signing).hex()), "7,3,2")
 
     def test_signs_zero_counts_for_an_answer_with_no_usage(self):
         base, signing = e2e.os.urandom(32), e2e.generate_key()
@@ -587,6 +591,25 @@ class BrokenOff(unittest.TestCase):
         self.assertNotIn({"end": True}, replies)
         self.assertNotIn("antseed_usage_receipt", data.decode())
 
+    def test_a_comment_after_the_done_event_changes_nothing(self):
+        # A heartbeat some engines send: no client acts on it, so the answer is still whole and signed.
+        machine, engine = serving_head(self)
+        engine.tail = "data: [DONE]\n\n: keep-alive\n\n"
+        replies, data, bases, _ = ask(machine, {"model": "m", "messages": [], "stream": True})
+        self.assertEqual(replies[-1], {"end": True})
+        self.assertNotIn("keep-alive", e2e.open_stream(data, 200, bases))
+        receipt = next(p["antseed_usage_receipt"] for p in records(data, True) if "antseed_usage_receipt" in p)
+        self.assertEqual((receipt["inputTokens"], receipt["outputTokens"]), (7, 2))
+
+    def test_an_event_is_refused_as_soon_as_it_passes_the_size_limit(self):
+        self.addCleanup(setattr, e2e, "MAX_EVENT_CHARS", e2e.MAX_EVENT_CHARS)
+        e2e.MAX_EVENT_CHARS = 100
+        sealer = e2e.ResponseSealer(os.urandom(32), WORKER)
+        self.assertTrue(sealer.push(b"data: " + b"x" * 94 + b"\n\n", 200))  # a whole event of exactly the limit
+        self.assertEqual(sealer.push(b"data: " + b"y" * 94, 200), b"")  # at the limit and unfinished: held
+        with self.assertRaisesRegex(ValueError, "size limit"):
+            sealer.push(b"y", 200)  # one more character, with no end in sight
+
     def test_an_event_the_engine_never_ends_is_not_held_without_limit(self):
         machine, engine = serving_head(self)
         self.addCleanup(setattr, e2e, "MAX_EVENT_CHARS", e2e.MAX_EVENT_CHARS)  # the module the service shares
@@ -597,19 +620,46 @@ class BrokenOff(unittest.TestCase):
         self.assertNotIn({"end": True}, replies)
         self.assertNotIn("antseed_usage_receipt", data.decode())
 
-    def test_a_second_machine_that_cannot_be_reached_is_given_up_on_quickly(self):
-        # Connecting has its own short limit, so a request whose caller left does not hold the check for long.
-        seen = {}
-        real = verify.socket.create_connection
-
-        def connect(address, timeout=None):
-            seen["timeout"] = timeout
-            return real(address, timeout=timeout)
+    def test_a_second_machine_that_cannot_be_reached_is_given_up_on_quickly_and_at_once_for_a_caller_that_left(self):
         serving_head(self)
-        verify.socket.create_connection = connect
-        self.addCleanup(setattr, verify.socket, "create_connection", real)
-        verify.call("127.0.0.1", {"op": "status"}, timeout=600)
-        self.assertEqual(seen["timeout"], verify.CONNECT_SECONDS)
+        self.addCleanup(setattr, verify, "writable", verify.writable)
+        self.addCleanup(setattr, verify, "CONNECT_SECONDS", verify.CONNECT_SECONDS)
+        verify.writable = lambda sock, seconds: time.sleep(0.02)  # a connection that never completes
+        verify.CONNECT_SECONDS = 0.3
+        started = time.monotonic()
+        with self.assertRaises(TimeoutError):
+            verify.call("127.0.0.1", {"op": "status"})
+        self.assertLess(time.monotonic() - started, 2)
+        # A caller that left does not wait even that long: the attempt ends the next time it looks.
+        verify.CONNECT_SECONDS = 60
+        held = []
+        gone = types.SimpleNamespace(left=lambda: True, hold=held.append)
+        started = time.monotonic()
+        with self.assertRaises(ConnectionAbortedError):
+            verify.call("127.0.0.1", {"op": "status"}, waiter=gone)
+        self.assertLess(time.monotonic() - started, 2)
+        self.assertEqual(held, [])
+
+    def test_a_reply_has_one_deadline_however_slowly_it_arrives(self):
+        listener = socket.create_server(("127.0.0.1", 0))
+        self.addCleanup(listener.close)
+
+        def trickle():  # a byte every 100 ms, and never the end of the line
+            peer, _ = listener.accept()
+            with peer:
+                try:
+                    for _ in range(60):
+                        peer.sendall(b" ")
+                        time.sleep(0.1)
+                except OSError:
+                    pass
+        threading.Thread(target=trickle, daemon=True).start()
+        self.addCleanup(setattr, verify, "PORT", verify.PORT)
+        verify.PORT = listener.getsockname()[1]
+        started = time.monotonic()
+        with self.assertRaises(TimeoutError):
+            verify.call("127.0.0.1", {"op": "status"}, timeout=0.6)
+        self.assertLess(time.monotonic() - started, 3)
 
     def test_a_caller_leaving_ends_its_wait_on_the_second_machine(self):
         machine, engine = serving_head(self)
@@ -618,16 +668,16 @@ class BrokenOff(unittest.TestCase):
         self.addCleanup(theirs.close)
         waiting, ended = threading.Event(), threading.Event()
 
-        def check(timeout=None, watch=None):
+        def check(timeout=None, waiter=None):
             if ended.is_set():
                 return  # the second machine answers again
-            watch(ours)
+            waiter.hold(ours)
             waiting.set()
             try:
                 if not ours.recv(1):
                     raise OSError("the wait was ended")
             finally:
-                watch(None)
+                waiter.hold(None)
                 ended.set()
         machine.server.check_second = check
         request, _, _ = sealed_request(machine, {"model": "m", "messages": []})

@@ -162,11 +162,11 @@ def require_same_engine(entries):
         if not same:
             verify.refuse("the second machine does not run what this one runs: " + path)
 
-def check_second(timeout=600, watch=None):
+def check_second(timeout=600, waiter=None):
     """Fresh TPM evidence from the second machine, judged by the record that came in this initrd: its chip must
-    be the one recorded. Once the secret is sent, it must still be the same boot: the same key. `watch` is told
-    each connection to it, so a caller that left can end the wait."""
-    boot = verify.attest(SETTINGS["peer"], PEER, timeout, watch)
+    be the one recorded. Once the secret is sent, it must still be the same boot: the same key. `waiter` (a
+    Caller) is told each connection to it, so one that left ends the wait."""
+    boot = verify.attest(SETTINGS["peer"], PEER, timeout, waiter)
     verify.judge(boot, PEER)
     require_same_engine(boot.entries)
     if second_key and boot.service_key != second_key[0]:
@@ -178,11 +178,21 @@ def send_secret(peer_point, secret):
     box = secret_box(mine.exchange(ec.ECDH(), e2e.public_key(peer_point))).encrypt(bytes(12), secret, None)
     verify.call(SETTINGS["peer"], {"op": "secret", "key": b64(e2e.point(mine)), "box": b64(box)})
 
+stopping = threading.Lock()
+stopped = []  # why, once: the first reason is the one an operator has to fix
+
 def stop(why):
+    """Stops serving for good. The first reason stays: killing the engine wakes its watcher, which would
+    otherwise report only that the engine exited."""
+    with stopping:
+        first = not stopped
+        if first:
+            stopped.append(str(why))
     serving.clear()
+    if first:
+        say(f"stopped: {why}. Reboot both machines.")
     for process in engine:
         process.kill()
-    say(f"stopped: {why}. Reboot both machines.")
 
 def wait_ready():
     while True:
@@ -265,15 +275,15 @@ def closed(sock):
 class Caller:
     """Watches the caller's connection while a request runs: once it closes, the work done for it is stopped."""
     def __init__(self, sock):
-        # engine: the socket this request waits on (the second machine's, then the engine's), held here
+        # upstream: the socket this request waits on (the second machine's, then the engine's), held here
         # because http.client may let go of it
-        self.sock, self.engine = sock, None
+        self.sock, self.upstream = sock, None
         self.gone, self.done = threading.Event(), threading.Event()
         threading.Thread(target=self.watch, daemon=True).start()
 
     def hold(self, sock):
         """The socket this request now waits on, or None once it stopped waiting."""
-        self.engine = sock
+        self.upstream = sock
         if sock is not None and self.gone.is_set():
             self.interrupt()  # it left between two exchanges
 
@@ -285,12 +295,16 @@ class Caller:
                 return
 
     def interrupt(self):
-        engine = self.engine
-        if engine is not None:
+        upstream = self.upstream
+        if upstream is not None:
             try:
-                engine.shutdown(socket.SHUT_RDWR)  # wakes a read waiting on the engine
+                upstream.shutdown(socket.SHUT_RDWR)  # wakes a read waiting on it
             except OSError:
                 pass
+
+    def left(self):
+        """Whether the caller has left, as the watcher last saw it."""
+        return self.gone.is_set()
 
     def check(self):
         """Raises once the caller has left, looking at the connection now: the watcher may not have yet."""
@@ -329,7 +343,7 @@ def check_second_for(caller):
     try:
         caller.check()
         try:
-            check_second(FOLLOWER_CHECK_SECONDS, caller.hold)
+            check_second(FOLLOWER_CHECK_SECONDS, caller)
         except verify.Refused as why:
             stop(why)
             raise
@@ -345,13 +359,13 @@ def open_and_run(req, send, sock):
     if len(body_bytes) > MAX_BODY_BYTES:
         send({"error": "request_too_large"})
         return
-    inner, length, base, (channel, request) = e2e.open_request(body_bytes, req["worker"], key)
-    body = engine_body(inner, length, req.get("check") is True)
+    opened = e2e.open_request(body_bytes, req["worker"], key)
+    body = engine_body(opened.inner, opened.length, req.get("check") is True)
     send({"accepted": True})
     caller = Caller(sock)
     try:
         check_second_for(caller)
-        sealer = e2e.ResponseSealer(base, req["worker"], receipt=(signing, channel, request))
+        sealer = e2e.ResponseSealer(opened.base, req["worker"], receipt=(signing, opened.channel, opened.request))
         run_engine(body, sealer, send, caller)
     finally:
         caller.done.set()
@@ -390,7 +404,7 @@ def run_engine(body, sealer, send, caller):
         connection.connect()
         caller.hold(connection.sock)
         caller.check()  # nothing reaches the engine for a caller that already left
-        connection.request("POST", "/v1/chat/completions", json.dumps(body), {"Content-Type": "application/json"})
+        connection.request(e2e.METHOD, e2e.PATH, json.dumps(body), {"Content-Type": "application/json"})
         response = connection.getresponse()
         streams = "text/event-stream" in (response.getheader("Content-Type") or "")
         (send_stream if streams else send_buffered)(response, sealer, send, caller)

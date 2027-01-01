@@ -9,7 +9,8 @@ from cryptography.hazmat.primitives.kdf.hkdf import HKDF
 
 VERSION = 3
 INFO = "antseed-worker-e2e/v3"
-ROUTE = "POST /v1/chat/completions"  # the one route a worker serves; never one the pool names
+METHOD, PATH = "POST", "/v1/chat/completions"
+ROUTE = f"{METHOD} {PATH}"  # the one route a worker serves; never one the pool names
 MAX_RECIPIENTS = 3
 b64 = lambda b: base64.b64encode(b).decode()
 un = lambda s: base64.b64decode(s, validate=True)
@@ -97,8 +98,12 @@ def receipt_message(worker, channel, request, answer, status, counts):
 
 # ── worker side ──
 
+# A sealed request, opened: its JSON object and that plaintext's length, the key its answer is sealed under,
+# and the payment channel and request digest its receipt names.
+Opened = collections.namedtuple("Opened", "inner length base channel request")
+
 def open_request(body, worker, key):
-    """(plaintext JSON object, plaintext length, response base key, (channel, request digest)) of a request sealed to `key` for `worker`."""
+    """The Opened request sealed to `key` for `worker`."""
     outer = parsed(body)
     envelope, model = outer["antseed_e2e"], outer["model"]
     if envelope["v"] != VERSION or not isinstance(model, str):
@@ -120,9 +125,9 @@ def open_request(body, worker, key):
     inner = json.loads(plaintext)
     if inner.get("model") != model:
         raise ValueError("inner and outer model differ")
-    return inner, len(plaintext), base, request_context(envelope, ciphertext)
+    return Opened(inner, len(plaintext), base, *request_context(envelope, ciphertext))
 
-MAX_EVENT_CHARS = 4 * 1024 * 1024  # one SSE event of an answer; a token's delta is a few hundred
+MAX_EVENT_CHARS = 4 * 1024 * 1024  # one SSE event of an answer, in decoded characters; a token's delta is a few hundred
 
 def split_events(buffer):
     parts = buffer.replace("\r\n", "\n").split("\n\n")
@@ -195,7 +200,6 @@ class ResponseSealer:
         return "".join(self._event(e, status) for e in events).encode()
 
     def finish(self, status):
-        self.buffer += self.decoder.decode(b"", True)
         # What is left was never ended by a blank line, so no client would dispatch it: it is dropped.
         self.buffer = ""
         return self._record(b"", status, True).encode()
@@ -214,11 +218,14 @@ class ResponseSealer:
         return f"data: {compact(out)}\n\n"
 
     def _event(self, event, status):
-        # [DONE] ends the answer: an event after it could raise the counts of one already finished.
+        data = event_data(event)
+        # [DONE] ends the answer: data after it could raise the counts of one already finished. A block with
+        # no data (a comment sent as a heartbeat) is nothing a client would act on, and is left out.
         if self.complete:
+            if data is None:
+                return ""
             raise ValueError("the engine sent an event after [DONE]")
         out = self._record(event.encode(), status, False)
-        data = event_data(event)
         self.complete = self.complete or data == "[DONE]"
         usage = usage_of(data) if data else None
         if usage is not None:

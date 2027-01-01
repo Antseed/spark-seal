@@ -41,8 +41,12 @@ sudo chown -R root:root /opt/sealed-tp2
 sudo chmod -R go-w /opt/sealed-tp2
 sudo install -d -m 755 /etc/ima
 # Keep a policy that was there before, for uninstall.sh.
-if [ -f /etc/ima/ima-policy ] && [ ! -e /etc/ima/ima-policy.before-sealed ] && ! cmp -s ima-policy /etc/ima/ima-policy; then
-    sudo cp -p /etc/ima/ima-policy /etc/ima/ima-policy.before-sealed
+# Kept as it is, not as what it points to: a policy that is a link is put back as that link.
+if [ -f /etc/ima/ima-policy ] && [ ! -e /etc/ima/ima-policy.before-sealed ] && [ ! -L /etc/ima/ima-policy.before-sealed ] \
+        && ! cmp -s ima-policy /etc/ima/ima-policy; then
+    sudo cp -pP /etc/ima/ima-policy /etc/ima/ima-policy.before-sealed
+    # install(1) below would write through a link into the file it points to.
+    [ ! -L /etc/ima/ima-policy ] || sudo rm -f /etc/ima/ima-policy
 fi
 # No policy before this one: uninstall.sh may remove it. Anything else it leaves alone.
 [ -e /etc/ima/ima-policy ] || sudo touch /etc/ima/ima-policy.created-by-sealed

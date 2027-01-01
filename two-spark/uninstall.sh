@@ -13,8 +13,8 @@ sudo ldconfig
 ours=$(cat /etc/ima/ima-policy.sealed-sha256 2>/dev/null || true)
 now=$(sha256sum /etc/ima/ima-policy 2>/dev/null | cut -d' ' -f1 || true)
 if [ -n "$ours" ] && [ "$now" = "$ours" ]; then
-    if [ -e /etc/ima/ima-policy.before-sealed ]; then
-        sudo mv /etc/ima/ima-policy.before-sealed /etc/ima/ima-policy
+    if [ -e /etc/ima/ima-policy.before-sealed ] || [ -L /etc/ima/ima-policy.before-sealed ]; then
+        sudo mv -T /etc/ima/ima-policy.before-sealed /etc/ima/ima-policy
     elif [ -e /etc/ima/ima-policy.created-by-sealed ]; then
         sudo rm -f /etc/ima/ima-policy
     else
@@ -22,7 +22,7 @@ if [ -n "$ours" ] && [ "$now" = "$ours" ]; then
         echo "/etc/ima/ima-policy is the sealed one, from an install that did not record what was there before: left in place, remove it by hand if it was not yours" >&2
     fi
     sudo rm -f /etc/ima/ima-policy.sealed-sha256 /etc/ima/ima-policy.created-by-sealed
-elif [ -e /etc/ima/ima-policy.before-sealed ] || [ -e /etc/ima/ima-policy.created-by-sealed ]; then
+elif [ -e /etc/ima/ima-policy.before-sealed ] || [ -L /etc/ima/ima-policy.before-sealed ] || [ -e /etc/ima/ima-policy.created-by-sealed ]; then
     echo "/etc/ima/ima-policy is not the one install.sh wrote: left as it is (any earlier one is ima-policy.before-sealed)" >&2
 fi
 # The kernel line from "Before you start" (program recording and the BPF security hooks) was added by hand, and may

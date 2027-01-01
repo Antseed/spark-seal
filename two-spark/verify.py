@@ -6,7 +6,7 @@ record names.
   verify.py [--ref DIR] run HOST "prompt" n  check, then talk to it encrypted
   verify.py status HOST                      why the head is not serving yet (not authenticated)
 The head's service imports this file to check the second machine."""
-import base64, collections, contextlib, datetime, fnmatch, hashlib, hmac, json, os, socket, struct, sys
+import base64, collections, contextlib, datetime, fnmatch, hashlib, hmac, json, os, select, socket, struct, sys, time
 from cryptography import x509
 from cryptography.hazmat.primitives import hashes
 from cryptography.hazmat.primitives.asymmetric import ec, padding
@@ -34,25 +34,82 @@ class Refused(Exception):
 def refuse(why):
     raise Refused(why)
 
-@contextlib.contextmanager
-def exchange(host, req, timeout=600, watch=None):
-    """Sends one request line to the service and gives its reply lines. `watch` is told the connection, so
-    whoever waits on the answer can close it."""
-    with socket.create_connection((host, PORT), timeout=min(timeout, CONNECT_SECONDS)) as s:
-        s.settimeout(timeout)
-        if watch:
-            watch(s)
-        try:
-            s.sendall(json.dumps(dict(req, v=PROTOCOL)).encode() + b"\n")
-            with s.makefile("rb") as replies:
-                yield replies
-        finally:
-            if watch:
-                watch(None)
+MAX_REPLY_BYTES = 64 * 1024 * 1024  # one reply line: evidence with a program log of a few MB
 
-def call(host, req, timeout=600, watch=None):
-    with exchange(host, req, timeout, watch) as replies:
-        reply = json.loads(replies.readline())
+def writable(sock, seconds):
+    """Whether `sock` finished connecting within `seconds`."""
+    waiting = select.poll()  # select() cannot take a descriptor above 1023
+    waiting.register(sock, select.POLLOUT)
+    return bool(waiting.poll(seconds * 1000))
+
+def connect(host, waiter=None):
+    """A connection to the service, within CONNECT_SECONDS. A `waiter` that left ends the attempt at once:
+    nothing else is waiting on it."""
+    family, kind, proto, _, address = socket.getaddrinfo(host, PORT, type=socket.SOCK_STREAM)[0]
+    s = socket.socket(family, kind, proto)
+    try:
+        s.setblocking(False)
+        s.connect_ex(address)
+        deadline = time.monotonic() + CONNECT_SECONDS
+        while not writable(s, 0.1):
+            if waiter and waiter.left():
+                raise ConnectionAbortedError("whoever waited on this connection left")
+            if time.monotonic() > deadline:
+                raise TimeoutError("the service could not be reached")
+        error = s.getsockopt(socket.SOL_SOCKET, socket.SO_ERROR)
+        if error:
+            raise OSError(error, os.strerror(error))
+        s.setblocking(True)
+        return s
+    except BaseException:
+        s.close()
+        raise
+
+@contextlib.contextmanager
+def connected(host, timeout, waiter):
+    """A connection to the service that `waiter` (a server.Caller, or nobody) is told of, so it can close it."""
+    with connect(host, waiter) as s:
+        s.settimeout(timeout)
+        if waiter:
+            waiter.hold(s)
+        try:
+            yield s
+        finally:
+            if waiter:
+                waiter.hold(None)
+
+@contextlib.contextmanager
+def exchange(host, req, timeout=600, waiter=None):
+    """Sends one request line to the service and gives its reply lines, each read within `timeout` of the last."""
+    with connected(host, timeout, waiter) as s:
+        s.sendall(json.dumps(dict(req, v=PROTOCOL)).encode() + b"\n")
+        with s.makefile("rb") as replies:
+            yield replies
+
+def reply_line(s, seconds):
+    """One reply line, within `seconds` in all: a service that sends a byte now and then is not waited on longer
+    than one that sends nothing."""
+    deadline, parts, size = time.monotonic() + seconds, [], 0
+    while True:
+        left = deadline - time.monotonic()
+        if left <= 0:
+            raise TimeoutError("the reply took too long")
+        s.settimeout(left)
+        part = s.recv(1 << 20)
+        if not part:
+            raise ConnectionError("the reply was cut off")
+        parts.append(part)
+        size += len(part)
+        if size > MAX_REPLY_BYTES:
+            raise ValueError("the reply is too large")
+        if b"\n" in part:
+            return b"".join(parts).split(b"\n", 1)[0]
+
+def call(host, req, timeout=600, waiter=None):
+    """One request and its one reply line, the whole of it within `timeout` seconds once connected."""
+    with connected(host, timeout, waiter) as s:
+        s.sendall(json.dumps(dict(req, v=PROTOCOL)).encode() + b"\n")
+        reply = json.loads(reply_line(s, timeout))
     if reply.get("error") == "unsupported_version":
         refuse(f"the service speaks protocol {reply.get('v')}, this verifier {PROTOCOL}: update both together")
     if "error" in reply:
@@ -194,15 +251,15 @@ def check_log(text, pcrs):
         refuse("measurement violations (files open for writing while measured): " + ", ".join(sorted(set(violations))))
     return entries
 
-def evidence(host, refs, timeout=600, watch=None):
+def evidence(host, refs, timeout=600, waiter=None):
     """The machine's answer to a fresh challenge: the PlatformEvidence of @antseed/node."""
-    identity = call(host, {"op": "identity"}, timeout, watch)
+    identity = call(host, {"op": "identity"}, timeout, waiter)
     ak, name = attestation_key(un(identity["akPublic"]))
     secret, nonce = os.urandom(32), os.urandom(32)
     # The intermediate is checked against the root after the answer; the EK is only used to wrap the secret.
     cert, chip = endorsement(un(identity["ekCertificate"]))
     reply = call(host, {"op": "attest", "nonce": nonce.hex(), "credential": b64(make_credential(cert.public_key(), name, secret))},
-                 timeout, watch)
+                 timeout, waiter)
     verify_chip_certificate(cert, un(reply["intermediateCertificate"]), refs)
     if un(reply["secret"]) != secret:
         refuse("the signing key is not inside the certified chip")
@@ -211,9 +268,9 @@ def evidence(host, refs, timeout=600, watch=None):
 
 AttestedBoot = collections.namedtuple("AttestedBoot", "service_key signing_key chip pcrs entries")
 
-def attest(host, refs, timeout=600, watch=None):
+def attest(host, refs, timeout=600, waiter=None):
     """What a machine that answered a fresh challenge showed."""
-    reply, chip, pcrs = evidence(host, refs, timeout, watch)
+    reply, chip, pcrs = evidence(host, refs, timeout, waiter)
     entries = check_log(reply["imaLog"], pcrs)
     pub, signing = bytes.fromhex(reply["serviceKey"]), bytes.fromhex(reply["signingKey"])
     e2e.public_key(pub)
@@ -221,6 +278,11 @@ def attest(host, refs, timeout=600, watch=None):
     if pcrs["15"] != sha(bytes(32) + key_measurement(pub, signing)).hex():
         refuse("these are not the keys recorded at boot")
     return AttestedBoot(pub, signing, chip, pcrs, entries)
+
+def require_programs_recorded(pcrs):
+    """PCR 12 holds what was executed: empty, the IMA policy was not loaded, and the log says nothing."""
+    if pcrs["12"] == "0" * 64:
+        refuse("programs were not recorded: the IMA policy was not loaded")
 
 def boot_of(pcrs):
     return {i: pcrs[i] for i in ("0", "2", "4", "7", "8", "9", "14")}
@@ -235,8 +297,7 @@ def judge(boot, refs):
         refuse("no record of a good boot")
     if chip not in good.get("chips", []):
         refuse(f"this TPM chip is not the recorded machine's: {chip}")
-    if boot.pcrs["12"] == "0" * 64:
-        refuse("programs were not recorded: the IMA policy was not loaded")
+    require_programs_recorded(pcrs)
     if set(good["bootPcrs"].get("9", "0")) == {"0"}:
         refuse("the record measured no initrd (PCR 9)")
     for i, value in boot_of(pcrs).items():
@@ -256,8 +317,7 @@ def record(folder, refs, boot):
     if chip not in chips:
         refuse(f"the record is of another TPM chip than this one ({chip}): delete it to record this machine")
     # A boot judge() could never accept is not recorded: it would replace a record that works.
-    if pcrs["12"] == "0" * 64:
-        refuse("programs were not recorded: the IMA policy was not loaded")
+    require_programs_recorded(pcrs)
     if set(pcrs["9"]) == {"0"}:
         refuse("this boot measured no initrd (PCR 9)")
     os.makedirs(folder, exist_ok=True)

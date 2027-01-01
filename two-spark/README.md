@@ -181,6 +181,31 @@ record. Then give pools and buyers H's new `good-boot.json` before the worker se
 always turns enforcement off, so start from the machine's step.
 Records come from the owner's machines; a real buyer needs ones published independently.
 
+## Upgrading from an earlier version
+
+This version is not compatible with the one before it: the service answers only requests that name protocol
+version 3, the two machines must run the same code to pair, and records of a good boot made before it are
+refused. There is no mixed state that serves. Take the service out of use, upgrade everything, enroll again:
+
+1. **Worker machine:** stop the Antseed worker, so no buyer is sent here. Keep the old checkout of this folder
+   on L, H and S until step 6 passes (copy it aside, or note its commit).
+2. **H, then S:** `sudo rm /etc/sealed-enforce && sudo update-initramfs -u && sudo reboot`. Neither machine
+   force-reboots on a failure from here on.
+3. **L, H, S, and the worker machine:** update this whole folder, not single files: `verify.py` needs the
+   `e2e.py` beside it. Update the Antseed worker to a release that names the protocol version.
+4. **L:** delete `ref/good-boot.json` and `ref-second/`. They are in the old format and name no TPM chip.
+5. Follow [Bring-up, in order](#bring-up-in-order) from step 1. Both machines are enrolled again, which is
+   also where you check that each record names the chip of the machine in front of you.
+6. **L:** steps 11 and 12 of the bring-up must pass before the worker is started again.
+
+**Going back.** Until step 6 passes, the old version is one install away: on H and S, in the old checkout, run
+`./install.sh <role> && sudo reboot` (without `/etc/sealed-enforce`), put the old records back on L, and use the
+old `verify.py`. If a machine will not boot, see the next section. After step 6, going back is the same steps
+in the old checkout, with its own enrollment.
+
+These steps follow from what the installer and the service do. They have not been run on hardware as an
+upgrade: do the first one with a display and keyboard on both machines.
+
 ## If it will not boot
 
 DGX OS has GRUB timeout 0: there is **no boot menu** and no editing the kernel line at the keyboard. A
