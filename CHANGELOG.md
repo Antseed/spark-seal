@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Two Sparks: the engine sets `NCCL_DEBUG=WARN`, so TensorFold no longer captures NCCL's log in `/tmp`.
+  Reading that log while NCCL held it open was a measurement violation, and the head stopped serving.
 - A sealed boot masks every systemd timer. One that fired after the record was made, such as the weekly
   `fstrim` or sysstat's 10-minute collection, could run an unrecorded program and stop the service.
 

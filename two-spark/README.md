@@ -3,10 +3,8 @@
 DeepSeek-V4.1-Flash split over two Sparks. The head answers requests sealed in Antseed's colony-pool envelope
 (end to end, v3); the second runs the follower rank.
 
-**Status (2026-12-31):** the version of 2026-12-30 ran on two DGX Sparks with both enforcing: they paired on
-their own after a reboot and a client verified them and got answers. **This version has not run on hardware.**
-It changes the service key to P-256, speaks Antseed's envelope, and adds boot changes (below); it is tested only
-on a software TPM (`test/`). It has had no outside review.
+**Status (2027-01-01):** this version runs on two DGX Sparks with both enforcing, upgraded from the one before
+it: a client verified them and got an answer, and `@antseed/node`'s check passed. It has had no outside review.
 
 **Through a pool.** Antseed's pool and buyers (with the release that adds the proof gate) each challenge this
 service themselves and check the evidence against reference values of their own, before the pool admits a worker
@@ -117,7 +115,10 @@ initrd stops the writers instead, all through `/run`, so `sealed.off` or `uninst
 A sealed boot also cannot upgrade a package that replaces `/etc/pam.d/sshd` or `login`: uninstall, or boot
 with `sealed.off`, to update.
 
-This list covers the violations seen so far (motd, utmp, journal and other logs) and is untested on hardware.
+This list covers the violations seen so far (motd, utmp, journal and other logs).
+
+The engine writes no log of its own either: both `engine-*.json` set `NCCL_DEBUG=WARN`. Without it TensorFold
+captures NCCL's log in `/tmp` and reads it back while NCCL still holds it open, which is such a violation.
 `verify.py enroll` names every file that still has one and records nothing until they are gone.
 
 ## Before you start
@@ -133,7 +134,9 @@ On both Sparks:
   (never written: `TF_DSV41_PREPARED_WRITE=0`).
 - Check HCA and interface names in `engine-*.json`, and `peer` in `engine-head.json`.
 - `shortcuts.txt`, identical on both machines: see "Files you create yourself".
-- `ref/leaf.cer` on each Spark: that machine's own TPM intermediate certificate (below).
+- `ref/leaf.cer` on each Spark: that machine's own TPM intermediate certificate (below). It can differ between
+  the two, and the other machine's is refused as "not from the chip maker": the issuer printed by
+  `sudo tpm2_nvread 0x01c00002 | openssl x509 -inform der -noout -issuer` must be the subject of that file.
 - `ref/root.cer`, the maker's root (Nuvoton `NPCTxxx ECC521 RootCA`), ships in this folder. The machine you
   `enroll` from and the head both need it.
 - Each machine's TPM chip id, read on the machine itself (`sudo tpm2_nvread 0x01c00002 | openssl x509 -inform
@@ -158,8 +161,9 @@ sudo touch /etc/sealed-enforce && sudo update-initramfs -u && sudo update-grub &
 5. **H:** `./install.sh head && sudo reboot` (not enforcing), and reboot S. Check `active` on both.
 6. **L:** `python3 verify.py status H` until `serving` or `stopped`.
 7. The first time it stops: the follower engine read files the record lacks. **Before rebooting S**, read
-   the names, run the `enroll S` command of step 3 again (it adds to the record), then repeat 4 to 6.
-   Expect two or three rounds. A stop always needs both machines rebooted.
+   the names, run the `enroll S` command of step 3 again (it adds to the record), then repeat 4 to 6, with S
+   rebooted and answering **before** H is. An H that boots first pairs with S's old boot, which then goes away
+   with what was to be recorded. Expect two or three rounds. A stop always needs both machines rebooted.
 8. **H:** once `serving`, enforce. Reboot S too. Wait for `serving`.
 9. **Worker machine:** open the SSH tunnel to H ([below](#serving-a-colony-pool)) and leave it open. A login
    adds what it reads and runs to H's program log, so it has to be there before H is recorded.
@@ -174,6 +178,9 @@ sudo touch /etc/sealed-enforce && sudo update-initramfs -u && sudo update-grub &
 `good-boot.json` is `@antseed/node`'s reference: `{chips, bootPcrs, files: [[path, digest, executed]], dataPaths}`.
 `enroll` adds to the file; delete it to start over. Log in to a Spark after recording and what you run is new:
 the check refuses until a reboot.
+
+Plugging or unplugging a monitor or keyboard can run a program too (Ubuntu's console setup): leave them alone
+while recording and afterwards.
 
 Records hold only for enforcing boots. After any rebuild of S's initrd (kernel or driver update, a new
 `install.sh`): redo the whole list, through enrolling H again and verifying it, since H's initrd carries S's
@@ -203,8 +210,8 @@ refused. There is no mixed state that serves. Take the service out of use, upgra
 old `verify.py`. If a machine will not boot, see the next section. After step 6, going back is the same steps
 in the old checkout, with its own enrollment.
 
-These steps follow from what the installer and the service do. They have not been run on hardware as an
-upgrade: do the first one with a display and keyboard on both machines.
+The upgrade has been run on hardware once; going back has not. Have a display and keyboard to move to
+whichever machine is about to reboot enforcing.
 
 ## If it will not boot
 

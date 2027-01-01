@@ -165,6 +165,7 @@
   "NCCL_IB_GID_INDEX": "3",
   "TF_DSV41_SESSIONS": "0",
   "TF_TP_ENCRYPT": "1",
+  "NCCL_DEBUG": "WARN",
   "NCCL_SHM_DISABLE": "1"
  },
  "peer": "192.168.100.2"
